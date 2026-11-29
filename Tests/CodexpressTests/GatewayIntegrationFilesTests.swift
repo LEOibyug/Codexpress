@@ -43,7 +43,7 @@ final class GatewayIntegrationFilesTests: XCTestCase {
                 monthStart: 0,
                 nextMonthStart: 2592000,
                 timezoneOffsetMinutes: 480,
-                quotaExceeded: false
+                quotaExceededReason: nil
             ),
             loadID: UUID()
         )

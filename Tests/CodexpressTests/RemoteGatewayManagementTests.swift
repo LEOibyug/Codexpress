@@ -16,15 +16,17 @@ final class RemoteGatewayManagementTests: XCTestCase {
         userID: String = "user-1",
         userName: String = "张三",
         activeRequests: Int = 1,
+        quotaExceeded: String? = nil,
         capabilities: [String] = ["user.status", "device.list", "device.issue", "device.revoke", "usage.analytics", "usage.requests", "usage.detail"]
     ) -> Reply {
         let caps = capabilities.map { "\"\($0)\"" }.joined(separator: ",")
+        let quotaExceededJSON = quotaExceeded.map { "\"\($0)\"" } ?? "null"
         return Reply("""
         {
           "instance_id": "\(instanceID)",
           "protocol": 1,
           "scope": "user",
-          "version": "0.4.0",
+          "version": "0.4.1",
           "capabilities": [\(caps)],
           "user": {
             "id": "\(userID)",
@@ -55,7 +57,7 @@ final class RemoteGatewayManagementTests: XCTestCase {
             "month_start": 0,
             "next_month_start": 2592000,
             "timezone_offset_minutes": 480,
-            "quota_exceeded": false
+            "quota_exceeded": \(quotaExceededJSON)
           }
         }
         """)
@@ -106,8 +108,15 @@ final class RemoteGatewayManagementTests: XCTestCase {
         let first = await manager.connect(url: "HTTPS://Alpha.Example:443/", token: "cxu-first-user-token")
         XCTAssertTrue(first)
         XCTAssertEqual(manager.endpoint, "https://alpha.example")
-        XCTAssertEqual(manager.version, "0.4.0")
+        XCTAssertEqual(manager.version, "0.4.1")
         XCTAssertEqual(manager.userSnapshot?.user.id, "user-1")
+        XCTAssertEqual(manager.userSnapshot?.user.quotaExceeded, false)
+        XCTAssertNil(manager.userSnapshot?.user.quotaExceededReason)
+
+        peer.replies = [Self.statusReply(quotaExceeded: "daily_usd")]
+        await manager.refresh()
+        XCTAssertEqual(manager.userSnapshot?.user.quotaExceeded, true)
+        XCTAssertEqual(manager.userSnapshot?.user.quotaExceededReason, "daily_usd")
         XCTAssertFalse(manager.legacyTokenMigrationRequired)
         XCTAssertFalse(peer.requests.contains { $0.url?.path.contains("/admin/v1") == true })
 
@@ -277,8 +286,8 @@ final class RemoteGatewayManagementTests: XCTestCase {
         XCTAssertTrue(peer.requests.isEmpty)
 
         for response in [
-            Reply(#"{"instance_id":"one","protocol":2,"scope":"user","version":"1","user":{"id":"u","name":"n","enabled":true,"expired":false,"limits":{},"active_requests":0,"totals":{"daily_usd":0,"monthly_usd":0,"total_usd":0,"daily_tokens":0,"monthly_tokens":0,"total_tokens":0},"day_start":0,"next_day_start":1,"month_start":0,"next_month_start":1,"timezone_offset_minutes":480,"quota_exceeded":false}}"#),
-            Reply(#"{"instance_id":"one","protocol":1,"scope":"admin","version":"1","user":{"id":"u","name":"n","enabled":true,"expired":false,"limits":{},"active_requests":0,"totals":{"daily_usd":0,"monthly_usd":0,"total_usd":0,"daily_tokens":0,"monthly_tokens":0,"total_tokens":0},"day_start":0,"next_day_start":1,"month_start":0,"next_month_start":1,"timezone_offset_minutes":480,"quota_exceeded":false}}"#),
+            Reply(#"{"instance_id":"one","protocol":2,"scope":"user","version":"1","user":{"id":"u","name":"n","enabled":true,"expired":false,"limits":{},"active_requests":0,"totals":{"daily_usd":0,"monthly_usd":0,"total_usd":0,"daily_tokens":0,"monthly_tokens":0,"total_tokens":0},"day_start":0,"next_day_start":1,"month_start":0,"next_month_start":1,"timezone_offset_minutes":480,"quota_exceeded":null}}"#),
+            Reply(#"{"instance_id":"one","protocol":1,"scope":"admin","version":"1","user":{"id":"u","name":"n","enabled":true,"expired":false,"limits":{},"active_requests":0,"totals":{"daily_usd":0,"monthly_usd":0,"total_usd":0,"daily_tokens":0,"monthly_tokens":0,"total_tokens":0},"day_start":0,"next_day_start":1,"month_start":0,"next_month_start":1,"timezone_offset_minutes":480,"quota_exceeded":null}}"#),
             Reply("redacted", code: 307),
         ] {
             peer.replies = [response]

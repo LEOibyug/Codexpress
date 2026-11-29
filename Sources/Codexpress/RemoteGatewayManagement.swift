@@ -55,7 +55,9 @@ struct RemoteUserProfile: Codable, Equatable {
     let monthStart: UInt64
     let nextMonthStart: UInt64
     let timezoneOffsetMinutes: Int
-    let quotaExceeded: Bool
+    let quotaExceededReason: String?
+
+    var quotaExceeded: Bool { quotaExceededReason != nil }
 
     enum CodingKeys: String, CodingKey {
         case id, name, enabled
@@ -68,7 +70,81 @@ struct RemoteUserProfile: Codable, Equatable {
         case monthStart = "month_start"
         case nextMonthStart = "next_month_start"
         case timezoneOffsetMinutes = "timezone_offset_minutes"
-        case quotaExceeded = "quota_exceeded"
+        case quotaExceededReason = "quota_exceeded"
+    }
+
+    init(
+        id: String,
+        name: String,
+        enabled: Bool,
+        expiresAt: UInt64?,
+        expired: Bool,
+        limits: RemoteUserLimits,
+        activeRequests: Int,
+        totals: RemoteUserTotals,
+        dayStart: UInt64,
+        nextDayStart: UInt64,
+        monthStart: UInt64,
+        nextMonthStart: UInt64,
+        timezoneOffsetMinutes: Int,
+        quotaExceededReason: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.expiresAt = expiresAt
+        self.expired = expired
+        self.limits = limits
+        self.activeRequests = activeRequests
+        self.totals = totals
+        self.dayStart = dayStart
+        self.nextDayStart = nextDayStart
+        self.monthStart = monthStart
+        self.nextMonthStart = nextMonthStart
+        self.timezoneOffsetMinutes = timezoneOffsetMinutes
+        self.quotaExceededReason = quotaExceededReason
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        expiresAt = try c.decodeIfPresent(UInt64.self, forKey: .expiresAt)
+        expired = try c.decode(Bool.self, forKey: .expired)
+        limits = try c.decode(RemoteUserLimits.self, forKey: .limits)
+        activeRequests = try c.decode(Int.self, forKey: .activeRequests)
+        totals = try c.decode(RemoteUserTotals.self, forKey: .totals)
+        dayStart = try c.decode(UInt64.self, forKey: .dayStart)
+        nextDayStart = try c.decode(UInt64.self, forKey: .nextDayStart)
+        monthStart = try c.decode(UInt64.self, forKey: .monthStart)
+        nextMonthStart = try c.decode(UInt64.self, forKey: .nextMonthStart)
+        timezoneOffsetMinutes = try c.decode(Int.self, forKey: .timezoneOffsetMinutes)
+        if let reason = (try? c.decodeIfPresent(String.self, forKey: .quotaExceededReason)) ?? nil {
+            quotaExceededReason = reason.isEmpty ? nil : reason
+        } else if (try? c.decodeIfPresent(Bool.self, forKey: .quotaExceededReason)) == true {
+            quotaExceededReason = "quota_exceeded"
+        } else {
+            quotaExceededReason = nil
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encodeIfPresent(expiresAt, forKey: .expiresAt)
+        try c.encode(expired, forKey: .expired)
+        try c.encode(limits, forKey: .limits)
+        try c.encode(activeRequests, forKey: .activeRequests)
+        try c.encode(totals, forKey: .totals)
+        try c.encode(dayStart, forKey: .dayStart)
+        try c.encode(nextDayStart, forKey: .nextDayStart)
+        try c.encode(monthStart, forKey: .monthStart)
+        try c.encode(nextMonthStart, forKey: .nextMonthStart)
+        try c.encode(timezoneOffsetMinutes, forKey: .timezoneOffsetMinutes)
+        try c.encode(quotaExceededReason, forKey: .quotaExceededReason)
     }
 }
 

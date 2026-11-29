@@ -159,6 +159,7 @@ final class GatewayIntegrationFiles {
             ],
         ]
         if let expiresAt = user.expiresAt { userInfo["expires_at"] = expiresAt }
+        if let reason = user.quotaExceededReason { userInfo["quota_exceeded_reason"] = reason }
 
         var envelope = fields(target)
         envelope["scope"] = "user"

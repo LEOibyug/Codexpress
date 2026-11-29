@@ -42,7 +42,7 @@ final class RemoteGatewayMenuTests: XCTestCase {
                 monthStart: 0,
                 nextMonthStart: 2592000,
                 timezoneOffsetMinutes: timezoneOffsetMinutes,
-                quotaExceeded: quotaExceeded
+                quotaExceededReason: quotaExceeded ? "daily_usd" : nil
             ),
             loadID: UUID()
         )

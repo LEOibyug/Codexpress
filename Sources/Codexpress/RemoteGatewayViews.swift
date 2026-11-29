@@ -34,13 +34,16 @@ struct GatewayTargetSheet: View {
                     ).settingsField().accessibilityLabel("用户密钥")
                     Text("验证成功后保存到本机私有文件，仅用于访问个人配额、设备与用量。")
                         .font(AppTypography.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Text("使用远端满 5 分钟后，本地网关将在空闲时关闭。仍使用本机地址的客户端需等切回本地后再连接。")
                     .font(AppTypography.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let error = management.message { InfoNote(text: error, symbol: "exclamationmark.triangle", color: .orange) }
             }
             Text("本机 OMP 扩展默认跟随所选网关；切换到远端后将为当前用户自动签发设备密钥。")
                 .font(AppTypography.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 if management.busy { ProgressView().controlSize(.small) }
                 Spacer()
