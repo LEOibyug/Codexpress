@@ -321,7 +321,6 @@ final class RemoteGatewayManagement: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var monitoring = false
     private var pollTimer: Timer?
-    private var prepareOMPOnLoad = true
 
     convenience init(directory: URL) {
         self.init(directory: directory) { request in
@@ -493,7 +492,6 @@ final class RemoteGatewayManagement: ObservableObject {
             fetchedAt = nil
             version = nil
             ompMessage = nil
-            prepareOMPOnLoad = true
         }
         profile = next
         endpoint = next.endpoint
@@ -504,7 +502,6 @@ final class RemoteGatewayManagement: ObservableObject {
 
     private func invalidateSharedTarget() throws {
         capabilities.removeAll()
-        prepareOMPOnLoad = ompMessage == nil
         try integrations.invalidate()
     }
 
@@ -553,19 +550,23 @@ final class RemoteGatewayManagement: ObservableObject {
         } catch {
             message = "远端状态已更新，但共享快照未更新。请检查状态目录权限并刷新。"
         }
-        guard prepareOMPOnLoad || retryOMP else { return }
-        activity = .exclusive
-        prepareOMPOnLoad = false
-        let failure = await integrations.prepareOMP(endpoint: profile.endpoint, instanceID: profile.instanceID, userID: status.user.id) {
+        let root = try Self.root(profile.endpoint)
+        struct ListedDevice: Decodable { let id: String }
+        let failure = await integrations.prepareOMP(endpoint: profile.endpoint, instanceID: profile.instanceID,
+                                                    userID: status.user.id, renew: retryOMP) { savedID in
+            let devices: [ListedDevice] = try await self.request(root, path: "user/v1/devices", token: profile.token, body: nil, id: id)
+            return devices.contains { $0.id == savedID }
+        } issue: {
             try self.check(id)
             // Record intent before the non-idempotent POST, even across target switches and restarts.
             if self.ompIssuanceAttempts.insert(profile.binding).inserted {
                 do { try self.persist(remote: true, profile: profile) }
                 catch { self.ompIssuanceAttempts.remove(profile.binding); throw error }
             } else if !retryOMP { throw RemoteManagementError("需要手动确认后再签发。") }
+            self.activity = .exclusive
             struct Device: Decodable { let id: String; let key: String }
             let device: Device = try await self.request(
-                try Self.root(profile.endpoint),
+                root,
                 path: "user/v1/devices",
                 token: profile.token,
                 body: Data(#"{"name":"OMP on Mac"}"#.utf8),

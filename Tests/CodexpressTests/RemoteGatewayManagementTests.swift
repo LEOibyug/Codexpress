@@ -66,6 +66,8 @@ final class RemoteGatewayManagementTests: XCTestCase {
     private static let status = statusReply()
     private static let deviceA = Reply("{\"id\":\"mac-1\",\"key\":\"cxr-\(String(repeating: "a", count: 64))\"}")
     private static let deviceB = Reply("{\"id\":\"mac-2\",\"key\":\"cxr-\(String(repeating: "b", count: 64))\"}")
+    private static let listedA = Reply(#"[{"id":"mac-1","name":"OMP on Mac"}]"#)
+    private static let listedB = Reply(#"[{"id":"mac-2","name":"OMP on Mac"}]"#)
 
     private func shared(_ directory: URL, _ name: String) throws -> JSONValue {
         try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: directory.appendingPathComponent(name)))
@@ -113,7 +115,7 @@ final class RemoteGatewayManagementTests: XCTestCase {
         XCTAssertEqual(manager.userSnapshot?.user.quotaExceeded, false)
         XCTAssertNil(manager.userSnapshot?.user.quotaExceededReason)
 
-        peer.replies = [Self.statusReply(quotaExceeded: "daily_usd")]
+        peer.replies = [Self.statusReply(quotaExceeded: "daily_usd"), Self.listedA]
         await manager.refresh()
         XCTAssertEqual(manager.userSnapshot?.user.quotaExceeded, true)
         XCTAssertEqual(manager.userSnapshot?.user.quotaExceededReason, "daily_usd")
@@ -149,7 +151,7 @@ final class RemoteGatewayManagementTests: XCTestCase {
         XCTAssertEqual(unverified["endpoint"].string, "https://beta.example")
         XCTAssertNil(unverified["device_key"].string)
 
-        peer.replies = [Self.status]
+        peer.replies = [Self.status, Self.listedA]
         await resumed.refresh()
         XCTAssertNotNil(resumed.userSnapshot)
         XCTAssertEqual(try shared(dir, "gateway-integrations.json")["device_key"].string, "cxr-" + String(repeating: "a", count: 64))
@@ -173,7 +175,7 @@ final class RemoteGatewayManagementTests: XCTestCase {
         XCTAssertEqual(peer.requests.count, count)
         XCTAssertEqual(restarted.endpoint, "https://beta.example")
 
-        peer.replies = [Self.status]
+        peer.replies = [Self.status, Self.listedA]
         let selected = await restarted.selectRemote()
         XCTAssertTrue(selected)
         XCTAssertEqual(try Data(contentsOf: local), sentinel)
@@ -329,6 +331,46 @@ final class RemoteGatewayManagementTests: XCTestCase {
         let body = try JSONDecoder().decode(JSONValue.self, from: XCTUnwrap(issued.httpBody))
         XCTAssertEqual(body, .object(["name": .string("OMP on Mac")]))
         XCTAssertEqual(try shared(dir, "gateway-integrations.json")["device_key"].string, "cxr-" + String(repeating: "a", count: 64))
+    }
+
+    func testMissingOMPDeviceStopsPublishingUntilExplicitRenewal() async throws {
+        let directory = try directory(), peer = Peer(), manager = peer.manager(directory)
+        let marker = "gateway-integrations.json"
+        peer.replies = [Self.status, Self.deviceA]
+        let connected = await manager.connect(url: "https://gateway.example", token: "cxu-fixture-user")
+        XCTAssertTrue(connected)
+        XCTAssertNotNil(try shared(directory, marker)["device_key"].string)
+
+        peer.replies = [Self.status, Reply("private error", code: 503)]
+        await manager.refresh()
+        XCTAssertNil(try shared(directory, marker)["device_key"].string)
+        XCTAssertTrue(manager.ompMessage?.contains("核验") == true)
+        XCTAssertNotNil(manager.userSnapshot)
+
+        peer.replies = [Self.status, Self.listedA]
+        await manager.refresh()
+        XCTAssertNotNil(try shared(directory, marker)["device_key"].string)
+        XCTAssertNil(manager.ompMessage)
+
+        peer.replies = [Self.status, Self.listedB]
+        await manager.refresh()
+        XCTAssertEqual(try shared(directory, marker)["mode"].string, "remote")
+        XCTAssertNil(try shared(directory, marker)["device_key"].string)
+        XCTAssertTrue(manager.ompMessage?.contains("不在当前用户名下") == true)
+        XCTAssertEqual(peer.requests.filter { $0.httpMethod == "POST" }.count, 1)
+
+        peer.replies = [Self.status, Reply("[]"), Self.deviceB]
+        await manager.retryOMP()
+        XCTAssertNil(manager.ompMessage)
+        XCTAssertEqual(try shared(directory, marker)["device_key"].string, "cxr-" + String(repeating: "b", count: 64))
+        XCTAssertEqual(peer.requests.filter { $0.httpMethod == "POST" }.count, 2)
+
+        let restarted = peer.manager(directory)
+        peer.replies = [Self.status, Self.listedB]
+        await restarted.refresh()
+        XCTAssertNil(restarted.ompMessage)
+        XCTAssertNotNil(try shared(directory, marker)["device_key"].string)
+        XCTAssertEqual(peer.requests.filter { $0.httpMethod == "POST" }.count, 2)
     }
 
     func testChangedBindingAndLinksCannotRestoreOrReplaceCredentials() async throws {

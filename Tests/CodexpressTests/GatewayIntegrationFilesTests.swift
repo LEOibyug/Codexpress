@@ -21,7 +21,7 @@ final class GatewayIntegrationFilesTests: XCTestCase {
         let omp = "gateway-integrations.json", cmux = "cmux-gateway.json"
 
         try bridge.selectRemote(endpoint: a, instanceID: "one", userID: "user-1")
-        let issued = await bridge.prepareOMP(endpoint: a, instanceID: "one", userID: "user-1") { ("device-u1", keyUser1) }
+        let issued = await bridge.prepareOMP(endpoint: a, instanceID: "one", userID: "user-1", isRegistered: { _ in true }) { ("device-u1", keyUser1) }
         XCTAssertNil(issued)
         XCTAssertEqual(try record(omp)["device_key"] as? String, keyUser1)
         XCTAssertEqual(try record(omp)["user_id"] as? String, "user-1")
@@ -85,18 +85,18 @@ final class GatewayIntegrationFilesTests: XCTestCase {
         // Switching user on the same gateway must not reuse the previous user's OMP key.
         try bridge.selectRemote(endpoint: a, instanceID: "one", userID: "user-2")
         XCTAssertNil(try record(omp)["device_key"])
-        let issued2 = await bridge.prepareOMP(endpoint: a, instanceID: "one", userID: "user-2") { ("device-u2", keyUser2) }
+        let issued2 = await bridge.prepareOMP(endpoint: a, instanceID: "one", userID: "user-2", isRegistered: { _ in true }) { ("device-u2", keyUser2) }
         XCTAssertNil(issued2)
         XCTAssertEqual(try record(omp)["device_key"] as? String, keyUser2)
 
         // A delayed mint for another target must never overwrite after switching back.
         try bridge.selectRemote(endpoint: b, instanceID: "two", userID: "user-x")
-        _ = await bridge.prepareOMP(endpoint: b, instanceID: "two", userID: "user-x") {
+        _ = await bridge.prepareOMP(endpoint: b, instanceID: "two", userID: "user-x", isRegistered: { _ in true }) {
             try bridge.selectRemote(endpoint: a, instanceID: "one", userID: "user-1")
             return ("device-b", keyOtherHost)
         }
         XCTAssertNil(try record(omp)["device_key"])
-        let reused = await bridge.prepareOMP(endpoint: a, instanceID: "one", userID: "user-1") { XCTFail("unexpected second mint"); return ("", "") }
+        let reused = await bridge.prepareOMP(endpoint: a, instanceID: "one", userID: "user-1", isRegistered: { $0 == "device-u1" }) { XCTFail("unexpected second mint"); return ("", "") }
         XCTAssertNil(reused)
         XCTAssertEqual(try record(omp)["device_key"] as? String, keyUser1)
 

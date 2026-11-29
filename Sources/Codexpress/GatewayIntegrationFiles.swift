@@ -97,18 +97,34 @@ final class GatewayIntegrationFiles {
     }
 
     /// The only non-idempotent request here is `issue`. Never retry it in this operation.
-    func prepareOMP(endpoint: String, instanceID: String, userID: String? = nil, issue: () async throws -> (id: String, key: String)) async -> String? {
+    func prepareOMP(endpoint: String, instanceID: String, userID: String? = nil, renew: Bool = false,
+                    isRegistered: (String) async throws -> Bool,
+                    issue: () async throws -> (id: String, key: String)) async -> String? {
         let requested = Target(endpoint: endpoint, instanceID: instanceID, userID: userID)
         guard requested == target, issuing == nil else { return nil }
         let ticket = generation
         issuing = ticket
         defer { if issuing == ticket { issuing = nil } }
+        let issuanceFailure = "OMP 设备凭证未就绪。若签发结果未知，请先核对我的设备后再试。"
+        var failure = issuanceFailure
         do {
             let credential: Device
-            if let saved = try device(for: requested) { credential = saved }
-            else {
+            let saved = try device(for: requested)
+            failure = "无法核验 OMP 设备授权，请检查远端连接后刷新。"
+            let registered: Bool
+            if let saved { registered = try await isRegistered(saved.id) }
+            else { registered = false }
+            guard generation == ticket, target == requested, !Task.isCancelled else { return nil }
+            if let saved, registered {
+                credential = saved
+            } else {
+                if saved != nil {
+                    try write(fields(requested), to: Self.ompFile)
+                    guard renew else { return "原 OMP 设备已不在当前用户名下。请选择「重试 OMP 接入」重新授权。" }
+                }
+                failure = issuanceFailure
                 let response = try await issue()
-                guard generation == ticket, target == requested else { return nil }
+                guard generation == ticket, target == requested, !Task.isCancelled else { return nil }
                 guard !response.id.isEmpty, validKey(response.key) else { throw CocoaError(.fileReadCorruptFile) }
                 credential = Device(target: requested, id: response.id, key: response.key)
                 try deviceFile(requested).replace(with: JSONEncoder().encode(credential))
@@ -118,8 +134,10 @@ final class GatewayIntegrationFiles {
             try write(omp, to: Self.ompFile)
             return nil
         } catch {
-            guard generation == ticket else { return nil }
-            return "OMP 设备凭证未就绪。若签发结果未知，请先核对我的设备后再试。"
+            guard generation == ticket, !Task.isCancelled else { return nil }
+            do { try write(fields(requested), to: Self.ompFile) }
+            catch { return "无法停用本机 OMP 设备凭证，请检查状态目录权限后刷新。" }
+            return failure
         }
     }
 
