@@ -33,7 +33,7 @@ struct SettingsView: View {
     private func remoteTitle(for item: SettingsPage) -> String {
         switch item {
         case .overview: "概览"
-        case .connections: "我的设备"
+        case .connections: management.capabilities.contains("apikey.list") ? "API 密钥" : "我的设备"
         case .usage: "我的用量"
         default: item.rawValue
         }

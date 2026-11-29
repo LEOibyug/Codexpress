@@ -40,7 +40,7 @@ struct RemoteGatewayConsole: View {
     private var pageTitle: String {
         switch page {
         case .overview: "概览"
-        case .connections: "我的设备"
+        case .connections: management.capabilities.contains("apikey.list") ? "API 密钥" : "我的设备"
         case .usage: "我的用量"
         default: page.rawValue
         }
@@ -81,7 +81,9 @@ struct RemoteGatewayConsole: View {
                         switch page {
                         case .overview: RemoteConsoleOverview(target: target)
                         case .models: RemoteConsoleModels(target: target, refreshID: modelRefreshID)
-                        case .connections: RemoteConsoleDevices(target: target)
+                        case .connections:
+                            if management.capabilities.contains("apikey.list") { RemoteConsoleAPIKeys(target: target) }
+                            else { RemoteConsoleDevices(target: target) }
                         case .usage: RemoteConsoleUsage(target: target)
                         case .sources, .general: EmptyView()
                         }

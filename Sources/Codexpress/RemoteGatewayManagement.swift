@@ -551,6 +551,18 @@ final class RemoteGatewayManagement: ObservableObject {
             message = "远端状态已更新，但共享快照未更新。请检查状态目录权限并刷新。"
         }
         let root = try Self.root(profile.endpoint)
+        if capabilities.contains("apikey.list") {
+            let failure = await integrations.selectOMPAPIKey(endpoint: profile.endpoint, instanceID: profile.instanceID,
+                                                             userID: status.user.id) {
+                try await self.fetchAPIKeys(root, profile: profile, userID: status.user.id)
+            } check: { key in
+                try self.check(id)
+                return try await self.probeOMP(root, key: key)
+            }
+            try check(id)
+            ompMessage = failure
+            return
+        }
         struct ListedDevice: Decodable { let id: String }
         let failure = await integrations.prepareOMP(endpoint: profile.endpoint, instanceID: profile.instanceID,
                                                     userID: status.user.id, renew: retryOMP) { savedID in
@@ -579,6 +591,43 @@ final class RemoteGatewayManagement: ObservableObject {
         }
         try check(id)
         ompMessage = failure
+    }
+
+    func apiKeys(for target: RemoteUserSnapshot) async throws -> [RemoteUserAPIKey] {
+        guard let profile, remoteSelected, target.loadID == targetID,
+              target.instanceID == profile.instanceID, userSnapshot?.user.id == target.user.id else { throw CancellationError() }
+        let keys = try await fetchAPIKeys(try Self.root(profile.endpoint), profile: profile, userID: target.user.id)
+        guard remoteSelected, target.loadID == targetID, self.profile?.binding == profile.binding else { throw CancellationError() }
+        return keys
+    }
+
+    private func fetchAPIKeys(_ root: URL, profile: Profile, userID: String) async throws -> [RemoteUserAPIKey] {
+        struct Bundle: Decodable {
+            let instance_id: String
+            let user_id: String
+            let keys: [RemoteUserAPIKey]
+        }
+        let bundle: Bundle = try await exchange(root, path: "user/v1/api-keys", token: profile.token, body: nil, method: "GET")
+        guard bundle.instance_id == profile.instanceID, bundle.user_id == userID,
+              bundle.keys.count <= 100, Set(bundle.keys.map(\.id)).count == bundle.keys.count else {
+            throw RemoteManagementError("API 密钥与当前用户或网关不符。")
+        }
+        return bundle.keys
+    }
+
+    private func probeOMP(_ root: URL, key: String) async throws -> Bool {
+        let url = root.appendingPathComponent("omp/v1/capabilities")
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpShouldHandleCookies = false
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await send(request)
+        guard let http = response as? HTTPURLResponse, http.url == url else { throw URLError(.badServerResponse) }
+        if http.statusCode == 401 || http.statusCode == 403 { return false }
+        struct Capabilities: Decodable { let websocket: Bool }
+        guard http.statusCode == 200, (try? JSONDecoder().decode(Capabilities.self, from: data)) != nil else {
+            throw URLError(.badServerResponse)
+        }
+        return true
     }
 
     func ingressKeys(for target: RemoteUserSnapshot) throws -> RemoteIngressKeys {

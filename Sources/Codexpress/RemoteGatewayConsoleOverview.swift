@@ -67,7 +67,7 @@ struct RemoteConsoleOverview: View {
                     Button("重试 OMP 接入") { Task { await management.retryOMP() } }.disabled(management.busy)
                 }
             }
-            SettingRow(title: "本机 OMP 扩展", subtitle: "扩展自动使用当前用户的远端设备密钥，无需手动复制。") {
+            SettingRow(title: "本机 OMP 扩展", subtitle: "扩展自动使用当前用户的有效 API 密钥。") {
                 Button("本机 OMP 接入…") { showingOMP = true }
             }
         }

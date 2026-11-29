@@ -191,7 +191,7 @@ struct RemoteGatewayMenu: View {
             HStack(spacing: 12) {
                 Button { openPage(.overview) } label: { Label("概览", systemImage: "macwindow") }
                 Button { openPage(.models) } label: { Label("模型", systemImage: "cube") }
-                Button { openPage(.connections) } label: { Label("我的设备", systemImage: "cable.connector") }
+                Button { openPage(.connections) } label: { Label("客户端接入", systemImage: "cable.connector") }
                 Button { openPage(.usage) } label: { Label("我的用量", systemImage: "chart.bar.xaxis") }
                 Spacer(minLength: 4)
                 Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q").foregroundStyle(.secondary)

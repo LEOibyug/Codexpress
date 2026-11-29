@@ -1,6 +1,12 @@
 import CryptoKit
 import Foundation
 
+struct RemoteUserAPIKey: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let key: String
+}
+
 /// Local IPC by atomic file replacement. cmux never opens the file that carries the OMP device key.
 @MainActor
 final class GatewayIntegrationFiles {
@@ -18,6 +24,7 @@ final class GatewayIntegrationFiles {
     private var target: Target?
     private var generation = UUID()
     private var issuing: UUID?
+    private var preferredAPIKeyID: String?
 
     init(directory: URL) { self.directory = directory }
 
@@ -38,6 +45,7 @@ final class GatewayIntegrationFiles {
         target = nil
         generation = UUID()
         issuing = nil
+        preferredAPIKeyID = nil
     }
 
     func invalidate() throws {
@@ -79,9 +87,12 @@ final class GatewayIntegrationFiles {
     }
 
     private func deviceFile(_ target: Target) -> RemoteManagementFile {
+        file("omp-device-\(fingerprint(target)).json")
+    }
+
+    private func fingerprint(_ target: Target) -> String {
         let identity = Data((target.endpoint + "\0" + target.instanceID + "\0" + (target.userID ?? "")).utf8)
-        let hash = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
-        return file("omp-device-\(hash).json")
+        return SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
     }
 
     private func validKey(_ key: String) -> Bool {
@@ -94,6 +105,42 @@ final class GatewayIntegrationFiles {
             guard device.target == target, !device.id.isEmpty, validKey(device.key) else { throw CocoaError(.fileReadCorruptFile) }
             return device
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+    }
+
+    func selectOMPAPIKey(endpoint: String, instanceID: String, userID: String,
+                         load: () async throws -> [RemoteUserAPIKey],
+                         check: (String) async throws -> Bool) async -> String? {
+        let requested = Target(endpoint: endpoint, instanceID: instanceID, userID: userID)
+        guard requested == target else { return nil }
+        let ticket = generation
+        let preference = file("omp-api-key-preference-\(fingerprint(requested)).json")
+        let preferred = preferredAPIKeyID ?? (try? JSONDecoder().decode(String.self, from: preference.read()))
+            ?? (try? device(for: requested))?.id
+        func current() -> Bool { generation == ticket && target == requested && !Task.isCancelled }
+        do {
+            let keys = try await load()
+            guard current() else { return nil }
+            let ordered = keys.filter { $0.id == preferred } + keys.filter { $0.id != preferred }
+            for item in ordered {
+                guard validKey(item.key) else { continue }
+                let usable = try await check(item.key)
+                guard current() else { return nil }
+                guard usable else { continue }
+                var publication = fields(requested)
+                publication["device_key"] = item.key  // Keep the OMP 0.1.16 publication compatible.
+                if preferred != item.id { try preference.replace(with: JSONEncoder().encode(item.id)) }
+                try write(publication, to: Self.ompFile)
+                preferredAPIKeyID = item.id
+                return nil
+            }
+            try write(fields(requested), to: Self.ompFile)
+            return "当前用户没有可用的 API 密钥。请在「API 密钥」中检查或创建密钥。"
+        } catch {
+            guard current() else { return nil }
+            do { try write(fields(requested), to: Self.ompFile) }
+            catch { return "无法更新本机 OMP 授权，请检查状态目录权限。" }
+            return "暂时无法核验当前用户的 API 密钥，请检查远端连接后刷新。"
+        }
     }
 
     /// The only non-idempotent request here is `issue`. Never retry it in this operation.

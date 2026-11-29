@@ -373,6 +373,49 @@ final class RemoteGatewayManagementTests: XCTestCase {
         XCTAssertEqual(peer.requests.filter { $0.httpMethod == "POST" }.count, 2)
     }
 
+    func testUserAPIKeysKeepPreferredAndRotateAfterRevocationOrRejection() async throws {
+        let directory = try directory(), peer = Peer(), manager = peer.manager(directory)
+        let first = "cxr-" + String(repeating: "a", count: 64)
+        let second = "cxr-" + String(repeating: "b", count: 64)
+        let marker = "gateway-integrations.json"
+        let status = Self.statusReply(capabilities: ["apikey.list", "apikey.issue", "apikey.revoke"])
+        let capability = Reply(#"{"websocket":false,"remote_compaction_v2":null}"#)
+        func bundle(_ keys: [String], user: String = "user-1") -> Reply {
+            let rows = keys.map { key in
+                ["id": key == first ? "a" : "b", "name": "Fixture", "key": key]
+            }
+            let data = try! JSONSerialization.data(withJSONObject: ["instance_id": "server-one", "user_id": user, "keys": rows])
+            return Reply(String(decoding: data, as: UTF8.self))
+        }
+        peer.replies = [status, bundle([first, second]), capability]
+        let connected = await manager.connect(url: "https://gateway.example", token: "cxu-fixture-user")
+        XCTAssertTrue(connected)
+        XCTAssertEqual(try shared(directory, marker)["device_key"].string, first)
+
+        peer.replies = [status, bundle([second, first]), capability]
+        await manager.refresh()
+        XCTAssertEqual(peer.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer \(first)")
+
+        peer.replies = [status, bundle([first, second]), Reply("", code: 401), capability]
+        await manager.refresh()
+        XCTAssertEqual(try shared(directory, marker)["device_key"].string, second)
+
+        let restarted = peer.manager(directory)
+        peer.replies = [status, bundle([first, second]), capability]
+        await restarted.refresh()
+        XCTAssertEqual(peer.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer \(second)")
+
+        peer.replies = [status, bundle([first]), capability]
+        await restarted.refresh()
+        XCTAssertEqual(try shared(directory, marker)["device_key"].string, first)
+
+        peer.replies = [status, bundle([second], user: "other-user")]
+        await restarted.refresh()
+        XCTAssertNil(try shared(directory, marker)["device_key"].string)
+        XCTAssertEqual(peer.requests.last?.url?.path, "/user/v1/api-keys")
+        XCTAssertTrue(peer.requests.allSatisfy { $0.httpMethod == "GET" })
+    }
+
     func testChangedBindingAndLinksCannotRestoreOrReplaceCredentials() async throws {
         let dir = try directory(), peer = Peer(), fm = FileManager.default
         let manager = peer.manager(dir)

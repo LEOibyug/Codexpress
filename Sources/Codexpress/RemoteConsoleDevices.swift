@@ -2,6 +2,99 @@ import AppKit
 import SwiftUI
 
 @MainActor
+struct RemoteConsoleAPIKeys: View {
+    let target: RemoteUserTarget
+    @State private var purpose: RemoteIngressPurpose = .codex
+    @State private var keys: [KeyLabel] = []
+    @State private var name = ""
+    @State private var revocation: KeyLabel?
+    @State private var busy = false
+    @State private var message: String?
+
+    private struct KeyLabel: Identifiable, Decodable { let id: String; let name: String }
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        SettingsCard("客户端接入", symbol: "cable.connector") {
+            Picker("客户端用途", selection: $purpose) {
+                ForEach(RemoteIngressPurpose.allCases, id: \.self) { Text($0.title).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 490)
+            SettingRow(title: "Base URL", subtitle: purpose.baseURL(endpoint: target.endpoint)) {
+                Button("复制地址") {
+                    guard target.current else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(purpose.baseURL(endpoint: target.endpoint), forType: .string)
+                }
+            }
+        }
+        SettingsCard("我的 API 密钥", symbol: "key", accessory: {
+            Button("刷新") { run { try await reload() } }.disabled(busy)
+        }) {
+            if let message { InfoNote(text: message) }
+            if keys.isEmpty && !busy { Text("暂无 API 密钥").foregroundStyle(.secondary) }
+            ForEach(keys) { key in
+                SettingRow(title: key.name) {
+                    HStack {
+                        Button("复制密钥") {
+                            run {
+                                let available = try await target.management.apiKeys(for: target.snapshot)
+                                guard let current = available.first(where: { $0.id == key.id }), target.current else { throw RemoteConsoleError.invalid }
+                                guard RemoteIngressClipboard.shared.copy(current.key) else { throw RemoteConsoleError.invalid }
+                                message = "已复制密钥，60 秒后清除。"
+                            }
+                        }
+                        Button("撤销…", role: .destructive) { revocation = key }
+                    }.disabled(busy)
+                }
+            }
+            SettingRow(title: "新增 API 密钥") {
+                HStack {
+                    TextField("密钥名称", text: $name).textFieldStyle(.roundedBorder).frame(maxWidth: 180)
+                    Button("创建") {
+                        let label = trimmed
+                        run {
+                            _ = try await target.call("apikey.issue", ["name": .string(label)])
+                            name = ""
+                            try await reload()
+                            await target.management.refresh()
+                        }
+                    }.disabled(trimmed.isEmpty || trimmed.utf8.count > 256)
+                }.disabled(busy)
+            }
+        }
+        .onAppear { run { try await reload() } }
+        .alert("撤销 API 密钥？", isPresented: Binding(get: { revocation != nil }, set: { if !$0 { revocation = nil } }), presenting: revocation) { key in
+            Button("取消", role: .cancel) {}
+            Button("撤销", role: .destructive) {
+                run {
+                    _ = try await target.call("apikey.revoke", ["id": .string(key.id), "confirm": .bool(true)])
+                    try await reload()
+                    await target.management.refresh()
+                }
+            }
+        } message: { key in Text("「\(key.name)」将立即失效。") }
+    }
+
+    private func reload() async throws {
+        keys = try remoteConsoleDecode([KeyLabel].self, await target.call("apikey.list"))
+    }
+
+    private func run(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !busy, target.current else { return }
+        busy = true
+        message = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do { try await action() }
+            catch {
+                guard target.current else { return }
+                message = (error as? LocalizedError)?.errorDescription ?? "操作未确认，请刷新密钥列表。"
+            }
+        }
+    }
+}
+
+@MainActor
 struct RemoteConsoleDevices: View {
     @EnvironmentObject private var management: RemoteGatewayManagement
     let target: RemoteUserTarget
