@@ -318,7 +318,14 @@ struct Attempt {
     diagnostic: Capture,
 }
 impl Attempt {
-    fn new(state: Arc<AppState>, source: &Source, request_id: &str, ingress: crate::usage::Ingress, peer: Option<&str>) -> Self {
+    fn new(
+        state: Arc<AppState>,
+        source: &Source,
+        request_id: &str,
+        ingress: crate::usage::Ingress,
+        peer: Option<&str>,
+        user: Option<&crate::users::UserIngress>,
+    ) -> Self {
         let record = UsageRecord {
             attempt_id: uuid::Uuid::new_v4().to_string(),
             request_id: request_id.into(),
@@ -334,6 +341,8 @@ impl Attempt {
             token_details: TokenDetails {
                 source_kind: Some("official".into()),
                 remote_peer_id: peer.map(str::to_owned),
+                remote_user_id: user.map(|u| u.user_id.clone()),
+                remote_user_name: user.map(|u| u.user_name.clone()),
                 ..Default::default()
             },
             complete: false,
@@ -537,8 +546,14 @@ async fn execute(
             };
             headers.insert("chatgpt-account-id", value);
         }
-        let mut attempt = Attempt::new(state.clone(), &source, &request_id, ingress,
-            crate::remote::public_peer(&parts.extensions));
+        let mut attempt = Attempt::new(
+            state.clone(),
+            &source,
+            &request_id,
+            ingress,
+            crate::remote::public_peer(&parts.extensions),
+            crate::remote::public_user(&parts.extensions),
+        );
         attempt.diagnostic.request(
             ingress.as_str(),
             "POST",

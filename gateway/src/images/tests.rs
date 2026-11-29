@@ -146,6 +146,17 @@ async fn edits_accept_sdk_multipart_over_two_megabytes_and_send_inline_codex_jso
     let device = management::dispatch(&state, "remote.preview", json!({
         "id":"device-a", "name":"Fixture", "host":"gateway.test", "config":""
     })).await.unwrap();
+    state.users.sync(crate::users::UserSyncConfig {
+        timezone_offset_minutes: 480,
+        users: vec![crate::users::UserRecord {
+            id: "user-img".into(),
+            name: "Image User".into(),
+            enabled: true,
+            expires_at: None,
+            limits: Default::default(),
+        }],
+        peer_users: std::collections::HashMap::from([("device-a".into(), "user-img".into())]),
+    }).unwrap();
     let bytes = bytes::Bytes::from(body);
     for remote in [false, true] {
         let (host, key) = if remote {
@@ -166,7 +177,9 @@ async fn edits_accept_sdk_multipart_over_two_megabytes_and_send_inline_codex_jso
     }
     let usage = state.usage.summary(1).unwrap();
     assert!(usage["recent"].as_array().unwrap().iter().any(|attempt| attempt["ingress"] == "image"
-        && attempt["token_details"]["remote_peer_id"] == "device-a"));
+        && attempt["token_details"]["remote_peer_id"] == "device-a"
+        && attempt["token_details"]["remote_user_id"] == "user-img"
+        && attempt["token_details"]["remote_user_name"] == "Image User"));
     task.abort();
 }
 #[tokio::test]

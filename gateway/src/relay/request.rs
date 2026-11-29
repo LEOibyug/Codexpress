@@ -26,6 +26,9 @@ pub(super) fn retry_request(parts: &Parts, bytes: Bytes) -> Request<Body> {
     if let Some(device) = parts.extensions.get::<crate::remote::PublicDevice>() {
         retry.extensions_mut().insert(*device);
     }
+    if let Some(user) = parts.extensions.get::<crate::users::UserIngress>() {
+        retry.extensions_mut().insert(user.clone());
+    }
     if let Some(ingress) = parts.extensions.get::<crate::chatbot::ChatbotIngress>() {
         retry.extensions_mut().insert(ingress.clone());
     }

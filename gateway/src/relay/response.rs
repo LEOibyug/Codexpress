@@ -298,6 +298,7 @@ impl Attempt {
         self.quota_reported = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         state: Arc<AppState>,
         source: &Source,
@@ -306,6 +307,7 @@ impl Attempt {
         input_units: u64,
         ingress: crate::usage::Ingress,
         peer: Option<&str>,
+        user: Option<&crate::users::UserIngress>,
     ) -> Self {
         state.inflight.fetch_add(1, Ordering::Relaxed);
         let record = UsageRecord {
@@ -327,6 +329,8 @@ impl Attempt {
                 is_subscription: Some(source.is_subscription),
                 source_identity: Some(source.identity()),
                 remote_peer_id: peer.map(str::to_owned),
+                remote_user_id: user.map(|u| u.user_id.clone()),
+                remote_user_name: user.map(|u| u.user_name.clone()),
                 ..Default::default()
             },
             complete: false,
@@ -477,6 +481,8 @@ impl Attempt {
                     is_subscription: record.token_details.is_subscription,
                     source_identity: record.token_details.source_identity.clone(),
                     remote_peer_id: record.token_details.remote_peer_id.take(),
+                    remote_user_id: record.token_details.remote_user_id.take(),
+                    remote_user_name: record.token_details.remote_user_name.take(),
                     upstream_cost: observer
                         .upstream_cost
                         .clone()
@@ -1354,7 +1360,7 @@ mod observation_tests {
         let directory = tempfile::tempdir().unwrap();
         let state = AppState::new(directory.path().to_owned(), 0, "fixture-key".into()).unwrap();
         let source:Source = serde_json::from_value(json!({"id":"fixture","name":"fixture","kind":"api","base_url":"http://127.0.0.1:1","enabled":true,"priority":0,"proxy":{"mode":"direct"},"models":[],"secret":{"api_key":"fixture"}})).unwrap();
-        let mut attempt = Attempt::new(state.clone(), &source, "request", "model", 8, crate::usage::Ingress::Native, None);
+        let mut attempt = Attempt::new(state.clone(), &source, "request", "model", 8, crate::usage::Ingress::Native, None, None);
         let mut observer = Observer {
             sse: true,
             ..Default::default()
@@ -1396,6 +1402,7 @@ mod observation_tests {
             "gpt-6-luna",
             1000,
             crate::usage::Ingress::Native,
+            None,
             None,
         );
         let mut observer = Observer {

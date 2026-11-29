@@ -15,7 +15,7 @@ pub(super) const ATTEMPT_ROWS: &str = r#"
         d.attempt_id IS NOT NULL AS diagnostic_available
     FROM usage u LEFT JOIN diagnostics d ON d.attempt_id=
         COALESCE(NULLIF(json_extract(u.metadata,'$.attempt_id'),''),'legacy:'||u.attempt)
-    WHERE u.started_at>=?1 AND u.started_at<?2 AND (?9 IS NULL OR json_extract(u.metadata,'$.token_details.remote_peer_id')=?9)"#;
+    WHERE u.started_at>=?1 AND u.started_at<?2 AND (?9 IS NULL OR json_extract(u.metadata,'$.token_details.remote_peer_id')=?9) AND (?10 IS NULL OR u.user_id=?10)"#;
 
 pub(super) const FILTERS: &str = r#"(?3 IS NULL OR source_id=?3) AND (?4 IS NULL OR model=?4) AND (?5 IS NULL OR ingress=?5)
     AND (?6 IS NULL OR status=?6 OR (?6='unsuccessful' AND status IN ('failed','interrupted')))
@@ -36,6 +36,7 @@ pub(super) struct Query {
     pub search: Option<String>,
     pub public_fields_only: bool,
     pub remote_peer_id: Option<String>,
+    pub remote_user_id: Option<String>,
     pub before: Option<i64>,
     pub limit: usize,
 }
@@ -48,7 +49,7 @@ impl Query {
         for key in object.keys() {
             let valid = matches!(
                 key.as_str(),
-                "from" | "to" | "day_starts" | "source_id" | "model" | "ingress" | "status" | "search" | "public_fields_only" | "remote_peer_id"
+                "from" | "to" | "day_starts" | "source_id" | "model" | "ingress" | "status" | "search" | "public_fields_only" | "remote_peer_id" | "remote_user_id"
             ) || !analytics && matches!(key.as_str(), "before" | "limit");
             ensure!(valid, "未知查询参数：{key}");
         }
@@ -118,6 +119,10 @@ impl Query {
         let search = optional_text(payload, "search", 256)?;
         let public_fields_only = payload.get("public_fields_only").map(|v| v.as_bool().ok_or_else(|| anyhow::anyhow!("公开查询标记无效"))).transpose()?.unwrap_or(false);
         let remote_peer_id = optional_text(payload, "remote_peer_id", 36)?.map(|s| uuid::Uuid::parse_str(&s).map(|id| id.to_string())).transpose()?;
+        let remote_user_id = optional_text(payload, "remote_user_id", 128)?;
+        if let Some(id) = &remote_user_id {
+            crate::users::validate_user_id(id)?;
+        }
         let before = if payload.get("before").is_none_or(Value::is_null) {
             None
         } else {
@@ -142,6 +147,7 @@ impl Query {
             search,
             public_fields_only,
             remote_peer_id,
+            remote_user_id,
             before,
             limit,
         })
@@ -158,6 +164,7 @@ impl Query {
             sql_text(&self.search),
             SqlValue::Integer(i64::from(self.public_fields_only)),
             sql_text(&self.remote_peer_id),
+            sql_text(&self.remote_user_id),
         ]
     }
 
@@ -212,6 +219,7 @@ pub(super) fn active_records(data: &StoreData, query: &Query) -> Result<Vec<Valu
     let mut records = Vec::new();
     for (record, started) in data.active.values() {
         if query.remote_peer_id.as_ref().is_some_and(|peer| record.token_details.remote_peer_id.as_ref() != Some(peer)) { continue; }
+        if query.remote_user_id.as_ref().is_some_and(|user| record.token_details.remote_user_id.as_ref() != Some(user)) { continue; }
         if record.started_at < query.from || record.started_at >= query.to {
             continue;
         }
@@ -340,7 +348,7 @@ pub(super) fn build(data: &StoreData, payload: &Value) -> Result<Value> {
         query.before.map_or(SqlValue::Null, SqlValue::Integer),
         SqlValue::Integer((stored_limit + 1) as i64),
     ]);
-    let list_sql = format!("WITH attempts AS ({ATTEMPT_ROWS}) SELECT {RECORD_COLUMNS},ingress,http_status,error_code,diagnostic_available FROM attempts WHERE {FILTERS} AND (?10 IS NULL OR attempt<?10) ORDER BY attempt DESC LIMIT ?11");
+    let list_sql = format!("WITH attempts AS ({ATTEMPT_ROWS}) SELECT {RECORD_COLUMNS},ingress,http_status,error_code,diagnostic_available FROM attempts WHERE {FILTERS} AND (?11 IS NULL OR attempt<?11) ORDER BY attempt DESC LIMIT ?12");
     let mut statement = data.connection.prepare(&list_sql)?;
     let mut stored = statement
         .query_map(rusqlite::params_from_iter(bindings.iter()), |row| {

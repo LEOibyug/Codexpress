@@ -190,6 +190,7 @@ fn appended_and_late_completions_extend_aligned_history_without_double_counting(
     let (_dir, data) = fixture();
     let store = crate::usage::UsageStore {
         data: std::sync::Mutex::new(data),
+        spend_version: Default::default(),
     };
     let from = 100_000;
     let day = 86_400;
@@ -266,6 +267,7 @@ fn rolling_window_adds_new_rows_and_moves_previous_rows_between_buckets() {
     let (_dir, data) = fixture();
     let store = crate::usage::UsageStore {
         data: std::sync::Mutex::new(data),
+        spend_version: Default::default(),
     };
     let from = 100_000;
     let rolling = |start| json!({"from":start,"to":start+3600,"day_starts":(start..=start+3600).step_by(300).collect::<Vec<_>>()});
@@ -305,6 +307,7 @@ fn corrections_diagnostics_and_shifted_windows_do_not_reuse_stale_totals() {
     persist(&data, &record("legacy", 100_000), Some("native"));
     let store = crate::usage::UsageStore {
         data: std::sync::Mutex::new(data),
+        spend_version: Default::default(),
     };
     let payload =
         json!({"from":100_000,"to":186_400,"day_starts":[100_000,186_400],"ingress":"native"});
@@ -494,4 +497,47 @@ fn high_cardinality_timings_stay_exact_after_appends_and_aligned_expansion() {
         store.analytics(&middle).unwrap()["performance"]["p50_latency_ms"],
         2049.5
     );
+}
+
+#[test]
+fn analytics_cache_isolates_remote_user_id_filters() {
+    let (_dir, mut data) = fixture();
+    let from = 100_000;
+    let mut a = record("user-a-req", from + 10);
+    a.token_details.remote_user_id = Some("user-a".into());
+    a.token_details.remote_user_name = Some("Alice".into());
+    data.connection
+        .execute(
+            "INSERT INTO usage(request_id,source_id,source_name,model,started_at,status,input_tokens,output_tokens,cached_input_tokens,complete,latency_ms,metadata,user_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            rusqlite::params![
+                a.request_id, a.source_id, a.source_name, a.model, a.started_at, a.status,
+                a.input_tokens, a.output_tokens, a.cached_input_tokens, a.complete, a.latency_ms,
+                json!({"attempt_id":a.attempt_id,"token_details":a.token_details,"cost":crate::pricing::estimate(&serde_json::to_value(&a).unwrap(),false)}).to_string(),
+                "user-a"
+            ],
+        )
+        .unwrap();
+
+    let mut b = record("user-b-req", from + 20);
+    b.input_tokens = 300;
+    b.token_details.remote_user_id = Some("user-b".into());
+    b.token_details.remote_user_name = Some("Bob".into());
+    data.connection
+        .execute(
+            "INSERT INTO usage(request_id,source_id,source_name,model,started_at,status,input_tokens,output_tokens,cached_input_tokens,complete,latency_ms,metadata,user_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            rusqlite::params![
+                b.request_id, b.source_id, b.source_name, b.model, b.started_at, b.status,
+                b.input_tokens, b.output_tokens, b.cached_input_tokens, b.complete, b.latency_ms,
+                json!({"attempt_id":b.attempt_id,"token_details":b.token_details,"cost":crate::pricing::estimate(&serde_json::to_value(&b).unwrap(),false)}).to_string(),
+                "user-b"
+            ],
+        )
+        .unwrap();
+
+    let qa = build(&mut data, &json!({"from":from,"to":from+86400,"day_starts":[from,from+86400],"remote_user_id":"user-a"})).unwrap();
+    let qb = build(&mut data, &json!({"from":from,"to":from+86400,"day_starts":[from,from+86400],"remote_user_id":"user-b"})).unwrap();
+    let qall = build(&mut data, &json!({"from":from,"to":from+86400,"day_starts":[from,from+86400]})).unwrap();
+    assert_eq!(qa["groups"][0]["input_tokens"], 100);
+    assert_eq!(qb["groups"][0]["input_tokens"], 300);
+    assert_eq!(qall["groups"][0]["input_tokens"], 400);
 }

@@ -185,3 +185,73 @@ fn upstream_and_unsuccessful_filter_include_failures_and_interruptions_only() {
     assert_eq!(success["total"], 1);
     assert_eq!(success["records"][0]["attempt_id"], "ok");
 }
+
+#[test]
+fn per_user_filtering_users_summary_and_billing_totals_work_across_legacy_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.sqlite");
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy.execute_batch("CREATE TABLE usage (attempt INTEGER PRIMARY KEY, request_id TEXT NOT NULL, source_id TEXT NOT NULL, source_name TEXT NOT NULL, model TEXT NOT NULL, started_at INTEGER NOT NULL, status TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL, complete INTEGER NOT NULL, latency_ms INTEGER NOT NULL);").unwrap();
+    legacy.execute("INSERT INTO usage VALUES (1,'old','a','Source A','gpt-6.1-sol',?1,'success',100,10,0,1,50)", [1_709_136_100i64]).unwrap();
+    drop(legacy);
+
+    let store = UsageStore::open(&path).unwrap();
+    let now = 1_709_222_300u64;
+    let mut r1 = record("u-a-1", now);
+    r1.input_tokens = 1_000;
+    r1.output_tokens = 100;
+    r1.cached_input_tokens = 0;
+    r1.token_details.source_kind = Some("api".into());
+    r1.token_details.source_identity = Some("id-a".into());
+    r1.token_details.input_estimated = false;
+    r1.token_details.output_estimated = false;
+    r1.token_details.remote_user_id = Some("user-a".into());
+    r1.token_details.remote_user_name = Some("Alice".into());
+    store.record(r1.clone()).unwrap();
+
+    let mut r2 = r1.clone();
+    r2.attempt_id = "u-b-1".into();
+    r2.request_id = "request-u-b-1".into();
+    r2.token_details.remote_user_id = Some("user-b".into());
+    r2.token_details.remote_user_name = Some("Bob".into());
+    store.record(r2).unwrap();
+
+    let mut active = r1.clone();
+    active.attempt_id = "u-a-live".into();
+    active.status = "streaming".into();
+    active.complete = false;
+    store.start(&active);
+
+    let filtered = store
+        .requests(&json!({"from":1_709_136_000,"to":now+10,"remote_user_id":"user-a"}))
+        .unwrap();
+    assert_eq!(filtered["total"], 2);
+    assert_eq!(filtered["active_count"], 1);
+
+    let summary = store
+        .users_summary(&json!({"from":1_709_136_000,"to":now+10}))
+        .unwrap();
+    let users = summary["users"].as_array().unwrap();
+    assert_eq!(users.len(), 3);
+    let alice = users.iter().find(|u| u["user_id"] == "user-a").unwrap();
+    assert_eq!(alice["user_name"], "Alice");
+    assert_eq!(alice["requests"], 2);
+    assert_eq!(alice["active_requests"], 1);
+    let unowned = users.iter().find(|u| u["user_id"].is_null()).unwrap();
+    assert_eq!(unowned["requests"], 1);
+
+    // Apply upstream billing correction and verify spend_version + quota totals reflect it.
+    let v_before = store.spend_version();
+    let plan = store.billing_plan("a", "id-a", "", true).unwrap().unwrap();
+    let matches = std::collections::HashMap::from([(1, Some(crate::usage::billing::ChargeMatch {
+        attempt: 2,
+        record_id: "cch-1".into(),
+        usd: 1.25,
+    }))]);
+    let updated = store.apply_billing("a", "id-a", "", &plan, matches).unwrap();
+    assert_eq!(updated, 1);
+    assert!(store.spend_version() > v_before);
+    let totals = store.user_quota_totals("user-a", now - 100, now - 1000).unwrap();
+    assert!((totals.daily_usd - 1.25).abs() < 1e-9);
+    assert!((totals.total_usd - 1.25).abs() < 1e-9);
+}

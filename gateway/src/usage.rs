@@ -6,13 +6,22 @@ mod models;
 mod requests;
 mod settlement;
 mod summary;
+mod users;
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 pub(crate) use settlement::identity as billing_identity;
-use std::{collections::HashMap, path::Path, sync::Mutex, time::Instant};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+    time::Instant,
+};
 use summary::stored_record;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -38,6 +47,10 @@ pub struct TokenDetails {
     pub source_identity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_peer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_user_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream_cost: Option<ReportedCost>,
 }
@@ -129,6 +142,7 @@ struct StoreData {
 }
 pub struct UsageStore {
     data: Mutex<StoreData>,
+    spend_version: AtomicU64,
 }
 impl UsageStore {
     pub fn open(path: &Path) -> Result<Self> {
@@ -143,18 +157,23 @@ impl UsageStore {
             CREATE INDEX IF NOT EXISTS usage_source ON usage(source_id);
             CREATE INDEX IF NOT EXISTS usage_source_time ON usage(source_id,started_at);
             CREATE INDEX IF NOT EXISTS usage_model_recent ON usage(model,started_at DESC,attempt DESC,input_tokens,output_tokens);")?;
-        let has_metadata = connection
+        let columns = connection
             .prepare("PRAGMA table_info(usage)")?
             .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .iter()
-            .any(|name| name == "metadata");
-        if !has_metadata {
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !columns.iter().any(|name| name == "metadata") {
             connection.execute(
                 "ALTER TABLE usage ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'",
                 [],
             )?;
         }
+        if !columns.iter().any(|name| name == "user_id") {
+            connection.execute("ALTER TABLE usage ADD COLUMN user_id TEXT", [])?;
+        }
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS usage_user_time ON usage(user_id,started_at)",
+            [],
+        )?;
         diagnostics::initialize(&connection)?;
         // Google omitted cachedContentTokenCount on cache misses in earlier builds.
         // Mark complete uncached Google samples as reported before repricing so cache rate includes misses.
@@ -241,7 +260,11 @@ impl UsageStore {
                 settlements: Default::default(),
                 last_attempt,
             }),
+            spend_version: AtomicU64::new(0),
         })
+    }
+    pub fn spend_version(&self) -> u64 {
+        self.spend_version.load(Ordering::Acquire)
     }
     /// In-memory counters only: status polling does not query SQLite or expose records.
     pub fn active_by_source(&self) -> HashMap<String, usize> {
@@ -288,10 +311,11 @@ impl UsageStore {
             "generation_timing_version":1,
             "billing_identity":billing_identity,"cost":cost}).to_string();
         let changes = data.connection.total_changes();
-        let result = data.connection.execute("INSERT INTO usage (request_id,source_id,source_name,model,started_at,status,input_tokens,output_tokens,cached_input_tokens,complete,latency_ms,metadata) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![record.request_id,record.source_id,record.source_name,record.model,number(record.started_at),record.status,number(record.input_tokens),number(record.output_tokens),number(cached),record.complete,number(record.latency_ms),metadata]);
+        let result = data.connection.execute("INSERT INTO usage (request_id,source_id,source_name,model,started_at,status,input_tokens,output_tokens,cached_input_tokens,complete,latency_ms,metadata,user_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![record.request_id,record.source_id,record.source_name,record.model,number(record.started_at),record.status,number(record.input_tokens),number(record.output_tokens),number(cached),record.complete,number(record.latency_ms),metadata,record.token_details.remote_user_id.as_deref()]);
         data.active.remove(&record.attempt_id);
         result?;
         analytics::preserve_after_write(&mut data, changes, None);
+        self.spend_version.fetch_add(1, Ordering::Release);
         let attempt = data.connection.last_insert_rowid();
         data.last_attempt = data.last_attempt.max(attempt);
         if let Some(identity) = billing_identity {
@@ -318,6 +342,7 @@ impl UsageStore {
             .as_str()
             .unwrap_or("")
             .to_owned();
+        let mut changed = false;
         for (source_id, kind, subscription) in sources {
             loop {
                 let pending = {
@@ -349,7 +374,11 @@ impl UsageStore {
                     )?;
                 }
                 transaction.commit()?;
+                changed = true;
             }
+        }
+        if changed {
+            self.spend_version.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
@@ -418,6 +447,36 @@ impl UsageStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("用量数据库不可用"))?;
         summary::build(&data, since, source_id, model)
+    }
+    pub fn user_quota_totals(
+        &self,
+        user_id: &str,
+        day_start: u64,
+        month_start: u64,
+    ) -> Result<crate::users::UserQuotaTotals> {
+        Ok(self
+            .user_quota_totals_versioned(user_id, day_start, month_start)?
+            .0)
+    }
+    pub(crate) fn user_quota_totals_versioned(
+        &self,
+        user_id: &str,
+        day_start: u64,
+        month_start: u64,
+    ) -> Result<(crate::users::UserQuotaTotals, u64)> {
+        let data = self
+            .data
+            .lock()
+            .map_err(|_| anyhow::anyhow!("用量数据库不可用"))?;
+        let totals = users::quota_totals(&data, user_id, day_start, month_start)?;
+        Ok((totals, self.spend_version.load(Ordering::Acquire)))
+    }
+    pub fn users_summary(&self, payload: &Value) -> Result<Value> {
+        let data = self
+            .data
+            .lock()
+            .map_err(|_| anyhow::anyhow!("用量数据库不可用"))?;
+        users::summary(&data, payload)
     }
 }
 

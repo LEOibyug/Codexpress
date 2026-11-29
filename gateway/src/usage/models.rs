@@ -39,11 +39,11 @@ mod tests {
         let store = UsageStore::open(&path).unwrap();
         let fixture = Connection::open(&path).unwrap();
         fixture.execute_batch(r#"
-            INSERT INTO usage VALUES (1,'older-model','a','A','old-only',9,'success',1000000,2000,800,1,20,'{}');
-            INSERT INTO usage VALUES (2,'earlier-sequence','a','A','z-heavy',10,'success',1000,2000,800,1,20,'{}');
+            INSERT INTO usage(attempt,request_id,source_id,source_name,model,started_at,status,input_tokens,output_tokens,cached_input_tokens,complete,latency_ms,metadata) VALUES (1,'older-model','a','A','old-only',9,'success',1000000,2000,800,1,20,'{}');
+            INSERT INTO usage(attempt,request_id,source_id,source_name,model,started_at,status,input_tokens,output_tokens,cached_input_tokens,complete,latency_ms,metadata) VALUES (2,'earlier-sequence','a','A','z-heavy',10,'success',1000,2000,800,1,20,'{}');
             WITH RECURSIVE attempts(n) AS (VALUES (3) UNION ALL SELECT n+1 FROM attempts WHERE n<997)
-            INSERT INTO usage SELECT n,'failure','a','A','z-heavy',10,'error',100,500,0,0,100,'{}' FROM attempts;
-            INSERT INTO usage VALUES
+            INSERT INTO usage(attempt,request_id,source_id,source_name,model,started_at,status,input_tokens,output_tokens,cached_input_tokens,complete,latency_ms,metadata) SELECT n,'failure','a','A','z-heavy',10,'error',100,500,0,0,100,'{}' FROM attempts;
+            INSERT INTO usage(attempt,request_id,source_id,source_name,model,started_at,status,input_tokens,output_tokens,cached_input_tokens,complete,latency_ms,metadata) VALUES
                 (998,'legacy','a','A','z-heavy',10,'success',100,60,40,1,1000,'{}'),
                 (999,'timed','b','B','z-heavy',10,'success',300,60,0,0,3000,'{"generation_timing_version":1,"first_token_latency_ms":2500,"generation_ms":500,"ingress":"omp","token_details":{"output_available":true,"output_estimated":false,"cached_input_reported":true}}'),
                 (1000,'estimated','b','B','z-heavy',10,'error',100,300,100,0,200,'{"token_details":{"cached_input_reported":true,"input_estimated":true}}'),

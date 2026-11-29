@@ -146,6 +146,11 @@ pub(crate) fn public_peer(extensions: &http::Extensions) -> Option<&str> {
     extensions.get::<PublicDevice>()?;
     extensions.get::<RemoteIngress>().map(|peer| peer.peer_id.as_str())
 }
+
+pub(crate) fn public_user(extensions: &http::Extensions) -> Option<&crate::users::UserIngress> {
+    extensions.get::<PublicDevice>()?;
+    extensions.get::<crate::users::UserIngress>()
+}
 pub struct RemoteAccess {
     settings: Mutex<Settings>,
     path: PathBuf,
@@ -368,12 +373,34 @@ pub fn verified_device_router(state: Arc<AppState>) -> axum::Router {
         .route("/v1/remote-check", get(|| async { Json(json!({"service":"codexpress","mode":"pool","version":1})) }))
         .layer(middleware::from_fn_with_state(state.clone(), crate::maintenance::http))
         .route_layer(middleware::from_fn_with_state(state, |State(state): State<Arc<AppState>>, mut request: Request, next: Next| async move {
-            let peer = request.extensions().get::<RemoteIngress>();
-            if request.headers().get_all("authorization").iter().count() != 1
-                || peer.is_none_or(|p| state.remote.peer(request.headers()).as_ref() != Some(&p.peer_id)) {
-                return StatusCode::UNAUTHORIZED.into_response();
-            }
+            let peer_id = {
+                let peer = request.extensions().get::<RemoteIngress>();
+                if request.headers().get_all("authorization").iter().count() != 1
+                    || peer.is_none_or(|p| state.remote.peer(request.headers()).as_ref() != Some(&p.peer_id))
+                {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                peer.expect("checked peer").peer_id.clone()
+            };
             request.extensions_mut().insert(PublicDevice);
+            let resolved = state
+                .users
+                .resolve_peer(&peer_id)
+                .or_else(|| request.extensions().get::<crate::users::UserIngress>().cloned());
+            if let Some(user) = resolved {
+                request.extensions_mut().insert(user.clone());
+                let now = crate::model::now();
+                if request.method() == axum::http::Method::POST {
+                    let guard = match state.users.admit(&state.usage, &user.user_id, now) {
+                        Ok(guard) => guard,
+                        Err(rejection) => return rejection.into_response(),
+                    };
+                    let response = next.run(request).await;
+                    return crate::users::attach_guard(response, guard);
+                } else if let Err(rejection) = state.users.check_access(&user.user_id, now) {
+                    return rejection.into_response();
+                }
+            }
             next.run(request).await
         }))
 }
@@ -460,5 +487,245 @@ mod tests {
         assert!(validate_host("127.0.0.1; touch /tmp/x").is_err());
         assert!(validate_host("https://example.com").is_err());
         assert!(validate_host("192.168.1.4").is_ok());
+    }
+
+    #[tokio::test]
+    async fn verified_device_router_enforces_user_limits_and_records_usage() {
+        use axum::routing::post;
+        use http_body_util::BodyExt;
+        use tokio::sync::Notify;
+        use tower::ServiceExt;
+
+        let hold = Arc::new(Notify::new());
+        let hold_stream = hold.clone();
+        let upstream = axum::Router::new().route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                let hold_stream = hold_stream.clone();
+                async move {
+                    if body["stream"] == true {
+                        let hold_this = body["input"] == "hold";
+                        let stream = async_stream::stream! {
+                            yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                                b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"
+                            ));
+                            if hold_this {
+                                hold_stream.notified().await;
+                                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                                    b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"
+                                ));
+                            } else {
+                                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                                    b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000000,\"output_tokens\":0}}}\n\n"
+                                ));
+                            }
+                        };
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from_stream(stream))
+                            .unwrap();
+                    }
+                    Json(json!({
+                        "id": "resp_1",
+                        "object": "response",
+                        "model": "gpt-6.1-sol",
+                        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+                        "usage": {"input_tokens": 1_000_000, "output_tokens": 0}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().to_owned(), 17863, "local-key".into()).unwrap();
+        crate::management::dispatch(
+            &state,
+            "sync",
+            json!({
+                "sources": [{
+                    "id": "src-1",
+                    "name": "API 1",
+                    "kind": "api",
+                    "base_url": format!("http://{upstream_addr}/v1"),
+                    "enabled": true,
+                    "priority": 0,
+                    "proxy": {"mode": "direct"},
+                    "models": ["gpt-6.1-sol"],
+                    "secret": {"api_key": "up-key"}
+                }],
+                "mode": "auto"
+            }),
+        )
+        .await
+        .unwrap();
+        let dev_a = crate::management::dispatch(
+            &state,
+            "remote.preview",
+            json!({"id":"peer-a","name":"Mac A","host":"gw.test","config":""}),
+        )
+        .await
+        .unwrap();
+        let dev_b = crate::management::dispatch(
+            &state,
+            "remote.preview",
+            json!({"id":"peer-b","name":"Mac B","host":"gw.test","config":""}),
+        )
+        .await
+        .unwrap();
+        let key_a = dev_a["key"].as_str().unwrap().to_owned();
+        let key_b = dev_b["key"].as_str().unwrap().to_owned();
+
+        state
+            .users
+            .sync(crate::users::UserSyncConfig {
+                timezone_offset_minutes: 480,
+                users: vec![crate::users::UserRecord {
+                    id: "user-alice".into(),
+                    name: "Alice".into(),
+                    enabled: true,
+                    expires_at: None,
+                    limits: crate::users::UserLimits {
+                        max_concurrent_requests: Some(1),
+                        daily_usd: Some(0.01),
+                        ..Default::default()
+                    },
+                }],
+                peer_users: std::collections::HashMap::from([("peer-a".into(), "user-alice".into())]),
+            })
+            .unwrap();
+
+        let make_req = |method: &str, uri: &str, peer_id: &str, key: &str, body: Option<Value>| {
+            let mut req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", "gw.test:17863")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(match body {
+                    Some(v) => axum::body::Body::from(v.to_string()),
+                    None => axum::body::Body::empty(),
+                })
+                .unwrap();
+            req.extensions_mut().insert(RemoteIngress { peer_id: peer_id.into() });
+            req
+        };
+
+        // 1. SSE stream holds concurrency slot until body finishes/drops.
+        let sse_resp = verified_device_router(state.clone())
+            .oneshot(make_req(
+                "POST",
+                "/v1/responses",
+                "peer-a",
+                &key_a,
+                Some(json!({"model":"gpt-6.1-sol","stream":true,"input":"hold"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let concurrent_err = verified_device_router(state.clone())
+            .oneshot(make_req(
+                "POST",
+                "/v1/responses",
+                "peer-a",
+                &key_a,
+                Some(json!({"model":"gpt-6.1-sol","stream":false,"input":"hi"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(concurrent_err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(concurrent_err.headers().get("retry-after").unwrap(), "1");
+        let err_json: Value = serde_json::from_slice(&concurrent_err.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(err_json["error"]["code"], "user_concurrency_exceeded");
+
+        // Unbound peer-b is completely unaffected.
+        let unbound = verified_device_router(state.clone())
+            .oneshot(make_req(
+                "POST",
+                "/v1/responses",
+                "peer-b",
+                &key_b,
+                Some(json!({"model":"gpt-6.1-sol","stream":false,"input":"hi"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unbound.status(), StatusCode::OK);
+
+        // Finish SSE stream -> concurrency slot is released.
+        hold.notify_one();
+        let _ = sse_resp.into_body().collect().await.unwrap();
+
+        // 2. Non-stream request via Chatbot + OMP records user_id and pushes spend over $0.01.
+        let chat_ok = verified_device_router(state.clone())
+            .oneshot(make_req(
+                "POST",
+                "/v1/chat/completions",
+                "peer-a",
+                &key_a,
+                Some(json!({"model":"gpt-6.1-sol","stream":false,"messages":[{"role":"user","content":"hi"}]})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(chat_ok.status(), StatusCode::OK);
+        let _ = chat_ok.into_body().collect().await.unwrap();
+
+        // 3. Budget exceeded -> POST fails with 429 user_quota_exceeded and NO retry-after; GET /v1/models still 200.
+        let budget_err = verified_device_router(state.clone())
+            .oneshot(make_req(
+                "POST",
+                "/omp/v1/responses",
+                "peer-a",
+                &key_a,
+                Some(json!({"model":"gpt-6.1-sol","stream":false,"input":"hi"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(budget_err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(budget_err.headers().get("retry-after").is_none());
+        let budget_json: Value = serde_json::from_slice(&budget_err.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(budget_json["error"]["code"], "user_quota_exceeded");
+
+        let models_ok = verified_device_router(state.clone())
+            .oneshot(make_req("GET", "/v1/models", "peer-a", &key_a, None))
+            .await
+            .unwrap();
+        assert_eq!(models_ok.status(), StatusCode::OK);
+
+        // 4. Disabled user -> GET /v1/models returns 403.
+        state
+            .users
+            .sync(crate::users::UserSyncConfig {
+                timezone_offset_minutes: 480,
+                users: vec![crate::users::UserRecord {
+                    id: "user-alice".into(),
+                    name: "Alice".into(),
+                    enabled: false,
+                    expires_at: None,
+                    limits: Default::default(),
+                }],
+                peer_users: std::collections::HashMap::from([("peer-a".into(), "user-alice".into())]),
+            })
+            .unwrap();
+        let disabled_get = verified_device_router(state.clone())
+            .oneshot(make_req("GET", "/v1/models", "peer-a", &key_a, None))
+            .await
+            .unwrap();
+        assert_eq!(disabled_get.status(), StatusCode::FORBIDDEN);
+
+        // Verify recorded usage has Alice's user_id & user_name.
+        let now = crate::model::now();
+        let alice_logs = state
+            .usage
+            .requests(&json!({"from":now.saturating_sub(60),"to":now+60,"remote_user_id":"user-alice"}))
+            .unwrap();
+        assert_eq!(alice_logs["total"], 2);
+        assert_eq!(alice_logs["records"][0]["token_details"]["remote_user_id"], "user-alice");
+        assert_eq!(alice_logs["records"][0]["token_details"]["remote_user_name"], "Alice");
+
+        upstream_task.abort();
     }
 }

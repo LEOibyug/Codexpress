@@ -209,6 +209,10 @@ impl UsageStore {
                 .correct(source, billing_identity, attempt, previous, current);
         }
         data.analytics_cache.clear();
+        if updated > 0 {
+            self.spend_version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         Ok(updated)
     }
 }
