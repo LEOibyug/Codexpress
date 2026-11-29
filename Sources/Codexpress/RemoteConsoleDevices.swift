@@ -16,6 +16,8 @@ struct RemoteConsoleAPIKeys: View {
 
     var body: some View {
         SettingsCard("客户端接入", symbol: "cable.connector") {
+            RemoteOMPSetupRow(subtitle: "扩展自动使用当前用户的有效 API 密钥。")
+            Divider()
             Picker("客户端用途", selection: $purpose) {
                 ForEach(RemoteIngressPurpose.allCases, id: \.self) { Text($0.title).tag($0) }
             }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 490)
@@ -105,7 +107,6 @@ struct RemoteConsoleDevices: View {
     @State private var deviceName = ""
     @State private var handoff: RemoteIngressCredential?
     @State private var confirmation: Confirmation?
-    @State private var showingOMP = false
     @State private var operationID: UUID?
     @State private var note: String?
     @State private var error: String?
@@ -152,9 +153,6 @@ struct RemoteConsoleDevices: View {
             case .discard: Button("清除记录", role: .destructive) { submit(action) }
             }
         } message: { Text("\($0.detail)\n\(target.endpoint)") }
-        .sheet(isPresented: $showingOMP) {
-            VStack(alignment: .trailing) { OMPSettingsView(); Button("完成") { showingOMP = false }.padding() }.frame(width: 660, height: 530)
-        }
     }
 
     private var connectionCard: some View {
@@ -190,7 +188,7 @@ struct RemoteConsoleDevices: View {
                 .font(AppTypography.caption).foregroundStyle(.secondary)
             if purpose == .omp {
                 Divider()
-                SettingRow(title: "本机 OMP 扩展", subtitle: "扩展自动连接当前用户对应的网关配置，无需复制密钥。") { Button("本机 OMP 接入…") { showingOMP = true } }
+                RemoteOMPSetupRow(subtitle: "扩展自动连接当前用户对应的网关配置。")
             }
         }
     }

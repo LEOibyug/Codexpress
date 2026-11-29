@@ -1,6 +1,23 @@
 import SwiftUI
 import AppKit
 
+struct RemoteOMPSetupRow: View {
+    let subtitle: String
+    @State private var showingSetup = false
+
+    var body: some View {
+        SettingRow(title: "本机 OMP 扩展", subtitle: subtitle) {
+            Button("本机 OMP 接入…") { showingSetup = true }
+        }
+        .sheet(isPresented: $showingSetup) {
+            VStack(alignment: .trailing, spacing: 0) {
+                OMPSettingsView()
+                Button("完成") { showingSetup = false }.keyboardShortcut(.cancelAction).padding()
+            }.frame(width: 660, height: 530)
+        }
+    }
+}
+
 struct OMPSettingsView: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject private var management: RemoteGatewayManagement

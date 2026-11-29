@@ -3,7 +3,6 @@ import SwiftUI
 struct RemoteConsoleOverview: View {
     @EnvironmentObject private var management: RemoteGatewayManagement
     let target: RemoteUserTarget
-    @State private var showingOMP = false
 
     private var user: RemoteUserProfile { target.snapshot.user }
 
@@ -19,12 +18,6 @@ struct RemoteConsoleOverview: View {
             accountCard
             quotaCard
             clientCard
-        }
-        .sheet(isPresented: $showingOMP) {
-            VStack(alignment: .trailing, spacing: 0) {
-                OMPSettingsView()
-                Button("完成") { showingOMP = false }.keyboardShortcut(.cancelAction).padding()
-            }.frame(width: 660, height: 530)
         }
     }
 
@@ -67,9 +60,9 @@ struct RemoteConsoleOverview: View {
                     Button("重试 OMP 接入") { Task { await management.retryOMP() } }.disabled(management.busy)
                 }
             }
-            SettingRow(title: "本机 OMP 扩展", subtitle: "扩展自动使用当前用户的有效 API 密钥。") {
-                Button("本机 OMP 接入…") { showingOMP = true }
-            }
+            RemoteOMPSetupRow(subtitle: management.capabilities.contains("apikey.list")
+                ? "扩展自动使用当前用户的有效 API 密钥。"
+                : "扩展自动连接当前用户对应的网关配置。")
         }
     }
 

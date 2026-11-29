@@ -32,7 +32,7 @@ struct GatewayTargetSheet: View {
                         useSaved ? "使用已保存的用户密钥" : "输入管理员分配的用户密钥（cxu-...）",
                         text: $token
                     ).settingsField().accessibilityLabel("用户密钥")
-                    Text("验证成功后保存到本机私有文件，仅用于访问个人配额、设备与用量。")
+                    Text("验证成功后保存到本机私有文件，用于查看账号数据和管理接入。")
                         .font(AppTypography.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -41,7 +41,7 @@ struct GatewayTargetSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if let error = management.message { InfoNote(text: error, symbol: "exclamationmark.triangle", color: .orange) }
             }
-            Text("本机 OMP 扩展默认跟随所选网关；切换到远端后将为当前用户自动签发设备密钥。")
+            Text("本机 OMP 扩展默认跟随所选网关。")
                 .font(AppTypography.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
