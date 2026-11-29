@@ -45,7 +45,11 @@ pub(crate) async fn budgets_revision_for_user(state: &Arc<AppState>, user_id: Op
     let _sync = state.routing_sync.lock().await;
     let mut catalog = state.model_metadata.write().await;
     catalog.refresh(&state.state_dir);
-    let base = format!("{}:{}", *state.model_compaction_revision.read().await, catalog.revision);
+    use sha2::{Digest, Sha256};
+    let images = crate::images::gateway_settings(state)
+        .map(|settings| format!("{:x}", Sha256::digest(settings.to_string())))
+        .unwrap_or_default();
+    let base = format!("{}:{}:{images}", *state.model_compaction_revision.read().await, catalog.revision);
     let user_rev = user_id
         .map(|uid| state.users.model_rules_revision(uid))
         .unwrap_or_default();

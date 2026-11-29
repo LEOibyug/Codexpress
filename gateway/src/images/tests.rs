@@ -69,6 +69,22 @@ fn request(port: u16, key: &str, path: &str, body: Option<Value>) -> Request {
         .insert(super::TestTarget("http://images.example/codex".into()));
     request
 }
+async fn public_key(state: &Arc<AppState>) -> String {
+    let device = management::dispatch(state, "remote.preview",
+        json!({"id":"image-client","name":"Image Client","host":"gw.test","config":""})).await.unwrap();
+    state.users.sync(serde_json::from_value(json!({
+        "users":[{"id":"image-user","name":"Image User","enabled":true}],
+        "peer_users":{"image-client":"image-user"}
+    })).unwrap()).unwrap();
+    device["key"].as_str().unwrap().to_owned()
+}
+
+fn public_request(key: &str, path: &str, payload: Value) -> Request {
+    let mut req = request(17863, key, path, Some(payload));
+    req.headers_mut().insert("host", "gw.test:17863".parse().unwrap());
+    req.extensions_mut().insert(crate::remote::RemoteIngress { peer_id: "image-client".into() });
+    req
+}
 async fn output(response: Response) -> Value {
     serde_json::from_slice(
         &to_bytes(response.into_body(), 128 * 1024 * 1024)
@@ -116,6 +132,15 @@ async fn image_gateway_uses_official_oauth_proxy_and_independent_key_without_tex
     assert_eq!(usage["recent"][0]["model"], "gpt-image-2");
     assert_eq!(usage["recent"][0]["status"], "success");
     assert_eq!(usage["recent"][0]["output_tokens"], 0);
+    let key = public_key(&state).await;
+    let response = crate::remote::verified_device_router(state.clone())
+        .oneshot(public_request(&key, "/images/v1/images/generations", json!({"prompt":"fixture"})))
+        .await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(output(response).await, result);
+    let usage = state.usage.summary(1).unwrap();
+    assert!(usage["recent"].as_array().unwrap().iter().any(|row|
+        row["ingress"] == "image" && row["token_details"]["remote_user_id"] == "image-user"));
     task.abort();
 }
 #[tokio::test]
@@ -643,12 +668,14 @@ async fn shared_omp_key_generates_and_edits_native_formats_with_image_usage_desp
     assert_eq!(output(forbidden).await["error"]["code"], "model_not_enabled_for_client");
     let mut large = PNG.to_vec();
     large.resize(2 * 1024 * 1024 + 1, 0);
-    for (edit, stream, format, path) in [
-        (false, true, "png", "/omp/v1/responses"),
-        (true, false, "png", "/omp/v1/responses"),
-        (false, false, "webp", "/omp/v1/codex/responses"),
-        (true, true, "webp", "/omp/v1/codex/responses"),
-        (true, false, "webp", "/omp/v1/codex/responses"),
+    let remote_key = public_key(&state).await;
+    for (edit, stream, format, path, remote) in [
+        (false, true, "png", "/omp/v1/responses", false),
+        (true, false, "png", "/omp/v1/responses", false),
+        (false, false, "webp", "/omp/v1/codex/responses", false),
+        (true, true, "webp", "/omp/v1/codex/responses", false),
+        (true, false, "webp", "/omp/v1/codex/responses", false),
+        (true, true, "webp", "/omp/v1/codex/responses", true),
     ] {
         let actual_format = if format == "webp" && edit { "webp" } else { "png" };
         let encoded = if actual_format == "webp" { FULL_WEBP } else { FULL_PNG };
@@ -661,9 +688,13 @@ async fn shared_omp_key_generates_and_edits_native_formats_with_image_usage_desp
             "tools":[{"type":"image_generation","action":if edit {"edit"} else {"generate"},"output_format":format,"size":"1024x1024"}],
             "tool_choice":{"type":"image_generation"},"input":[{"role":"user","content":content}],
             "client_metadata":{"codexpress_session_id":"image-real-session"}});
-        let mut req = request(port, &key, path, Some(body.clone()));
+        let (router, mut req) = if remote {
+            (crate::remote::verified_device_router(state.clone()), public_request(&remote_key, path, body.clone()))
+        } else {
+            (crate::chatbot::router(state.clone()), request(port, &key, path, Some(body.clone())))
+        };
         req.headers_mut().insert("session_id", "parent-cache".parse().unwrap());
-        let response = crate::chatbot::router(state.clone()).oneshot(req).await.unwrap();
+        let response = router.oneshot(req).await.unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(response.headers()["x-codexpress-source-id"], state.sources.read().await[0].source.id);
         assert_eq!(response.headers()["x-codexpress-source-identity"], state.sources.read().await[0].source.identity());
@@ -688,11 +719,12 @@ async fn shared_omp_key_generates_and_edits_native_formats_with_image_usage_desp
             .oneshot(request(port, &image_key, "/omp/v1/responses", Some(body))).await.unwrap();
         assert_eq!(wrong_key.status(), 401);
     }
-    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
     {
         let threads = threads.lock().unwrap();
-        assert_eq!(threads.len(), 5);
-        assert!(threads.iter().all(|thread| thread == &threads[0]));
+        assert_eq!(threads.len(), 6);
+        assert!(threads[..5].iter().all(|thread| thread == &threads[0]));
+        assert_ne!(threads[5], threads[0]);
     }
     let sources = state.sources.read().await;
     assert_eq!(sources[0].health, "exhausted");
@@ -756,8 +788,19 @@ async fn native_images_share_validation_switch_selection_and_isolated_rate_limit
     state.images.settings.lock().unwrap().source_id = Some("missing".into());
     let unavailable = router.clone().oneshot(request(port, &key, "/omp/v1/responses", Some(body.clone()))).await.unwrap();
     assert_eq!(unavailable.status(), 503);
-    state.images.settings.lock().unwrap().source_id = None;
-    state.images.settings.lock().unwrap().enabled = false;
+    let before = crate::omp_ingress::budgets_revision(&state).await;
+    let listener_before = state.images.status().await.unwrap();
+    assert!(images::configure_gateway(&state, false, Some("missing")).await.is_err());
+    assert_eq!(state.images.settings().unwrap().source_id.as_deref(), Some("missing"));
+    assert_eq!(images::configure_gateway(&state, false, Some("official")).await.unwrap(),
+        json!({"enabled":false,"source_id":"official","model":"gpt-image-2"}));
+    assert_ne!(crate::omp_ingress::budgets_revision(&state).await, before);
+    let listener_after = state.images.status().await.unwrap();
+    assert_eq!(listener_before["port"], listener_after["port"]);
+    assert_eq!(listener_before["running"], listener_after["running"]);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&state.images.path).unwrap()).unwrap();
+    assert_eq!(saved["source_id"], "official");
+    assert_eq!(saved["enabled"], false);
     let disabled = router.oneshot(request(port, &key, "/omp/v1/responses", Some(body))).await.unwrap();
     assert_eq!(disabled.status(), 503);
     assert_eq!(calls.load(Ordering::Relaxed), 1);

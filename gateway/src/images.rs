@@ -149,6 +149,43 @@ pub(crate) async fn discoverable_for_user(
             && crate::model_policy::source_allowed(&policies, MODEL, &source.id)
     })
 }
+async fn select_source(state: &Arc<AppState>, source_id: Option<&str>) -> Result<Option<String>> {
+    if let Some(id) = source_id {
+        if !state.sources.read().await.iter().any(|r| r.source.id == id && r.source.kind == "official") {
+            bail!("请选择已有的官方账号");
+        }
+    }
+    Ok(source_id.map(str::to_owned))
+}
+
+pub fn gateway_settings(state: &Arc<AppState>) -> Result<Value> {
+    let settings = state.images.settings()?;
+    Ok(json!({"enabled":settings.enabled,"source_id":settings.source_id,"model":MODEL}))
+}
+
+/// Configure the shared image adapters without opening a local listener or
+/// changing its port/key. The public gateway already authenticates ingress.
+pub async fn configure_gateway(
+    state: &Arc<AppState>,
+    enabled: bool,
+    source_id: Option<&str>,
+) -> Result<Value> {
+    let _configuration = state.config_lock.lock().await;
+    let _submission = state.routing_sync.lock().await;
+    let mut next = state.images.settings()?;
+    next.enabled = enabled;
+    next.source_id = select_source(state, source_id).await?;
+    save_settings(&state.images, next)?;
+    gateway_settings(state)
+}
+
+fn save_settings(access: &ImageAccess, settings: Settings) -> Result<()> {
+    let mut current = access.settings.lock().map_err(|_| anyhow::anyhow!("图片生成接入忙碌"))?;
+    secure_write(&access.path, &serde_json::to_vec(&settings)?)?;
+    *current = settings;
+    Ok(())
+}
+
 pub async fn configure(state: &Arc<AppState>, payload: Value) -> Result<Value> {
     let _configuration = state.config_lock.lock().await;
     let mut listener = state.images.listener.lock().await;
@@ -188,36 +225,16 @@ pub async fn configure(state: &Arc<AppState>, payload: Value) -> Result<Value> {
         bail!("请为图片生成使用独立 Key");
     }
     if let Some(v) = payload.get("source_id") {
-        next.source_id = if v.is_null() {
+        let requested = if v.is_null() {
             None
         } else {
-            Some(
-                v.as_str()
-                    .filter(|s| !s.is_empty())
-                    .context("官方账号无效")?
-                    .into(),
-            )
+            Some(v.as_str().filter(|s| !s.is_empty()).context("官方账号无效")?)
         };
-        if let Some(id) = &next.source_id {
-            if !state
-                .sources
-                .read()
-                .await
-                .iter()
-                .any(|r| r.source.id == *id && r.source.kind == "official")
-            {
-                bail!("请选择已有的官方账号");
-            }
-        }
+        next.source_id = select_source(state, requested).await?;
     }
     let change = ListenerChange::prepare(listener.as_ref(), next.enabled, std::net::Ipv4Addr::LOCALHOST, next.port)
         .await.context("图片生成端口被占用，请更换端口")?;
-    secure_write(&state.images.path, &serde_json::to_vec(&next)?)?;
-    *state
-        .images
-        .settings
-        .lock()
-        .map_err(|_| anyhow::anyhow!("图片生成接入忙碌"))? = next;
+    save_settings(&state.images, next)?;
     change.apply(&mut listener, || router(state.clone()));
     drop(listener);
     state.images.status().await
