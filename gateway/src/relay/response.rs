@@ -277,6 +277,7 @@ pub(super) struct Attempt {
     published: Instant,
     pub(super) diagnostic: Capture,
     captured_prefix: usize,
+    collected_http_error: bool,
     captured_transport_error: bool,
     saved_failure: Option<Value>,
     pub(super) manual_trial: Option<routing::manual::Trial>,
@@ -345,7 +346,7 @@ impl Attempt {
             source,
             &state.gateway_key,
             ingress,
-            peer.is_some(),
+            peer.is_some() && !state.retains_remote_errors(),
         );
         Self {
             state,
@@ -354,6 +355,7 @@ impl Attempt {
             record: Some(record),
             diagnostic,
             captured_prefix: 0,
+            collected_http_error: false,
             captured_transport_error: false,
             saved_failure: None,
             manual_trial: None,
@@ -372,9 +374,12 @@ impl Attempt {
         upstream: &mut reqwest::Response,
         prefix: &mut Vec<(Bytes, Instant)>,
     ) {
-        if !upstream.status().is_client_error() && !upstream.status().is_server_error() {
+        if self.collected_http_error
+            || !(upstream.status().is_client_error() || upstream.status().is_server_error())
+        {
             return;
         }
+        self.collected_http_error = true;
         for (chunk, _) in prefix.iter().skip(self.captured_prefix) {
             self.diagnostic.chunk(chunk);
         }

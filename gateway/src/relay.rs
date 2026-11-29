@@ -1851,6 +1851,7 @@ async fn forward_once(
             // SSE and output-bearing JSON must not inherit replay permission
             // from the HTTP status alone. The actual upstream status is forwarded.
             let status = if upstream_sse || http_output { StatusCode::OK } else { upstream_status };
+            let retain_remote_error = remote_peer.is_some() && state.retains_remote_errors();
             let probe = if !is_google && (upstream_sse || (upstream_status.is_success()
                 && (manual_candidate || (!degraded && (binding.is_some() || opaque_state)
                     && (priority_probe || probe_unknown_id
@@ -1860,6 +1861,9 @@ async fn forward_once(
                 match probe_context_rejection(&mut upstream, &mut prefix, request_is_stream, &mut attempt).await {
                     Ok(probe) => Some(probe),
                     Err(()) => {
+                        if retain_remote_error {
+                            attempt.collect_error(&mut upstream, &mut prefix).await;
+                        }
                         if manual_candidate { manual.abandon(&state); }
                         return error(StatusCode::BAD_GATEWAY, "来源响应中断，提交结果不明确；未自动重试");
                     }
@@ -1867,6 +1871,10 @@ async fn forward_once(
             } else {
                 None
             };
+            if retain_remote_error {
+                // Retry and public error projection can discard the rest of the body.
+                attempt.collect_error(&mut upstream, &mut prefix).await;
+            }
             let http_quota = effective_http_error.and_then(retries::quota_code);
             let stream_quota = probe.as_ref().and_then(|probe| probe.quota_code.as_deref());
             let saw_quota_in_response = http_quota.is_some() || stream_quota.is_some();

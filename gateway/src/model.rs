@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, AtomicUsize},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -306,6 +306,7 @@ pub struct AppState {
     pub bindings: Mutex<HashMap<String, String>>,
     pub(crate) last_pricing_sources: Mutex<Option<Vec<(String, String, bool)>>>,
     pub usage: Arc<crate::usage::UsageStore>,
+    retain_remote_errors: AtomicBool,
     pub affinity: Arc<crate::affinity::AffinityStore>,
     pub history: Arc<crate::history::HistoryStore>,
     pub remote: crate::remote::RemoteAccess,
@@ -372,6 +373,7 @@ impl AppState {
             bindings: Mutex::new(HashMap::new()),
             last_pricing_sources: Mutex::new(None),
             usage: Arc::new(usage),
+            retain_remote_errors: AtomicBool::new(false),
             affinity: crate::affinity::AffinityStore::open(&state_dir.join("affinity.sqlite"))?,
             history: Arc::new(crate::history::HistoryStore::open(
                 &state_dir.join("history.sqlite"),
@@ -398,6 +400,15 @@ impl AppState {
 
     pub fn hold_gateway_ingress(&self, hold: bool) {
         self.maintenance.hold_ingress(hold);
+    }
+
+    /// Opt in on a managed gateway with a private diagnostic store.
+    pub fn enable_remote_error_retention(&self) {
+        self.retain_remote_errors.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn retains_remote_errors(&self) -> bool {
+        self.retain_remote_errors.load(Ordering::Relaxed)
     }
 
     pub async fn wait_for_gateway_shutdown(&self) {

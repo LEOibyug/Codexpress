@@ -606,6 +606,39 @@ async fn image_error_feedback_is_saved_without_oauth_or_request_content() {
     ] {
         assert!(!detail.to_string().contains(private));
     }
+
+    let remote_key = public_key(&state).await;
+    let remote = crate::remote::verified_device_router(state.clone());
+    for retain in [false, true] {
+        if retain {
+            state.enable_remote_error_retention();
+        }
+        let response = remote.clone().oneshot(public_request(&remote_key, "/omp/v1/codex/responses", json!({
+            "model":"text-model", "stream":true,
+            "input":[{"role":"user","content":[{"type":"input_text","text":"PRIVATE-IMAGE-PROMPT"}]}],
+            "tools":[{"type":"image_generation","action":"generate","output_format":"png"}],
+            "tool_choice":{"type":"image_generation"}
+        }))).await.unwrap();
+        assert_eq!(response.status(), 400);
+        let usage = state.usage.summary(1).unwrap();
+        let attempt_id = &usage["recent"][0]["attempt_id"];
+        let detail = state.usage.detail(&json!({"attempt_id":attempt_id})).unwrap();
+        assert_eq!(detail["record"]["ingress"], "omp");
+        let diagnostic = &detail["diagnostic"];
+        assert_eq!(diagnostic["http_status"], 400);
+        if retain {
+            assert_eq!(diagnostic["body_complete"], true);
+            let feedback: Value = serde_json::from_str(diagnostic["body_text"].as_str().unwrap()).unwrap();
+            assert_eq!(feedback["error"]["code"], "invalid_image");
+            assert_eq!(feedback["error"]["details"]["reason"], "unsupported size");
+            assert_eq!(feedback["error"]["details"]["access_token"], "[已隐藏]");
+        } else {
+            assert_eq!(diagnostic["body_text"], "");
+        }
+        for private in ["PRIVATE-OAUTH", "PRIVATE-IMAGE-PROMPT", &remote_key] {
+            assert!(!detail.to_string().contains(private));
+        }
+    }
     task.abort();
 }
 
@@ -669,6 +702,7 @@ async fn shared_omp_key_generates_and_edits_native_formats_with_image_usage_desp
     let mut large = PNG.to_vec();
     large.resize(2 * 1024 * 1024 + 1, 0);
     let remote_key = public_key(&state).await;
+    state.enable_remote_error_retention();
     for (edit, stream, format, path, remote) in [
         (false, true, "png", "/omp/v1/responses", false),
         (true, false, "png", "/omp/v1/responses", false),
@@ -735,6 +769,7 @@ async fn shared_omp_key_generates_and_edits_native_formats_with_image_usage_desp
     assert!(usage["recent"].as_array().unwrap().iter().all(|record| record["ingress"] == "omp"));
     let detail = state.usage.detail(&json!({"attempt_id":usage["recent"][0]["attempt_id"]})).unwrap();
     assert_eq!(detail["diagnostic"]["ingress"], "omp");
+    assert_eq!(detail["diagnostic"]["body_text"], "");
     assert_eq!(usage["recent"][0]["input_tokens"], 12);
     assert_eq!(usage["recent"][0]["output_tokens"], 34);
     assert_eq!(state.inflight.load(Ordering::Relaxed), 0);

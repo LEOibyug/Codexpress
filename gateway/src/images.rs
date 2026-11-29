@@ -387,7 +387,7 @@ impl Attempt {
             source,
             &state.gateway_key,
             ingress,
-            peer.is_some(),
+        peer.is_some() && !state.retains_remote_errors(),
         );
         Self {
             state,

@@ -37,8 +37,8 @@ impl Capture {
         Self::for_request(attempt_id, created_at, source, gateway_key, ingress, false)
     }
 
-    /// Public device traffic records status and timings, never upstream bodies,
-    /// URLs, header values or free-form errors (which may contain credentials).
+    /// A metadata-only attempt keeps its status and timings without upstream
+    /// feedback, URL, or header values.
     pub(crate) fn for_request(attempt_id: &str, created_at: u64, source: &Source, gateway_key: &str,
         ingress: Ingress, metadata_only: bool) -> Self {
         fn strings(value: &Value, secrets: &mut Vec<String>) {
