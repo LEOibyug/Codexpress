@@ -25,15 +25,11 @@ struct SourcesView: View {
 struct SourcesPage: View {
     @EnvironmentObject private var model: AppModel
     let sources: [Source]
-    var remote: RemoteSourcesContext? = nil
     @State private var editing: EditingSource?
     @State private var deleting: Source?
     @State private var search = ""
     @State private var expandedSources = Set<String>()
     @State private var showingRouting = false
-    @State private var importing = false
-    @State private var remoteAccount: RemoteConsoleAccountSession?
-    @State private var remoteLogin: RemoteConsoleAccountSession?
     @State private var editError: String?
 
     var body: some View {
@@ -45,7 +41,6 @@ struct SourcesPage: View {
                         Button("OpenAI API Platform") { addOpenAI() }
                         Button("Google AI Studio") { addGoogle() }
                         Button("Responses API") { addAPI() }
-                        if remote != nil { Divider(); importButton }
                     } label: { Label("添加来源", systemImage: "plus") }
                         .menuStyle(.borderedButton).buttonStyle(.borderedProminent).disabled(!canEdit)
                 }
@@ -61,15 +56,13 @@ struct SourcesPage: View {
                 }.help(routingSummary)
             }
             if let editError { InfoNote(text: editError, color: .orange) }
-            if let message = remote?.notice { InfoNote(text: message, color: .orange) }
             if sources.isEmpty {
-                EmptyState("暂无来源", subtitle: remote != nil || model.running ? "添加 ChatGPT 账号、OpenAI API Platform、Google AI Studio 或 Responses API 服务，开始分配请求。" : "网关启动后可添加 ChatGPT 账号、OpenAI API Platform、Google AI Studio 或 Responses API 服务。", symbol: "server.rack") {
+                EmptyState("暂无来源", subtitle: model.running ? "添加 ChatGPT 账号、OpenAI API Platform、Google AI Studio 或 Responses API 服务，开始分配请求。" : "网关启动后可添加 ChatGPT 账号、OpenAI API Platform、Google AI Studio 或 Responses API 服务。", symbol: "server.rack") {
                     HStack(spacing: 10) {
                         Button("官方账号") { addOfficial() }.buttonStyle(.borderedProminent)
                         Button("OpenAI API Platform") { addOpenAI() }.buttonStyle(.bordered)
                         Button("Google AI Studio") { addGoogle() }.buttonStyle(.bordered)
                         Button("Responses API") { addAPI() }.buttonStyle(.bordered)
-                        if remote != nil { importButton.buttonStyle(.bordered) }
                     }.disabled(!canEdit)
                 }
             } else {
@@ -82,7 +75,7 @@ struct SourcesPage: View {
                 sourceList
             }
         }.settingsPage()
-            .onChange(of: remote == nil ? model.loginSource : nil) { _, sourceID in
+            .onChange(of: model.loginSource) { _, sourceID in
                 guard let sourceID else { return }
                 expandedSources.insert(sourceID)
                 let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -91,38 +84,11 @@ struct SourcesPage: View {
                 }
             }
             .sheet(item: $editing) { item in
-                SourceEditor(source: item.source, isNew: item.isNew, remote: remote?.pool).environmentObject(model)
-                    .onAppear { remote?.pool.draft.sourceEditorOpen = true }
-                    .onDisappear { remote?.pool.draft.sourceEditorOpen = false }
-            }
-            .sheet(isPresented: $importing) {
-                if let remote {
-                    RemoteSourceImport(sources: model.sources, endpoint: remote.pool.target.endpoint, current: remote.pool.valid,
-                                       hasCredentials: model.canManageCredentials, supportsSourceCompactionV2: remote.pool.target.supportsSourceCompactionV2) { source, includeKey in
-                        try remote.pool.importSource(source, includeKey: includeKey, credential: model.credentialSnapshot.load(source.id))
-                    }
-                }
-            }
-            .sheet(item: $remoteLogin) { session in
-                if let remote, let source = sources.first(where: { $0.id == session.source.id }), remote.canUse(source), session.target.current {
-                    RemoteSourceAccountActions(source: session.source, snapshot: session.target.pool, generation: session.target.generation, canQueryUpstream: !remote.missingCredential(source))
-                } else { unavailableAccount { remoteLogin = nil } }
-            }
-            .sheet(item: $remoteAccount) { session in
-                if let remote, let source = sources.first(where: { $0.id == session.source.id }), remote.canUse(source), !remote.missingCredential(source), session.target.current {
-                    RemoteConsoleAccount(session: session)
-                } else { unavailableAccount { remoteAccount = nil } }
+                SourceEditor(source: item.source, isNew: item.isNew).environmentObject(model)
             }
             .sheet(isPresented: $showingRouting) {
                 VStack(spacing: 0) {
-                    if let remote {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: AppMetrics.sectionSpacing) {
-                                PageHeading("分配策略", subtitle: "设置来源选择和失败重试。提交修改后生效。")
-                                RemoteRoutingSettingsCards(draft: remote.pool.draft, target: remote.pool.target)
-                            }.settingsPage().disabled(!remote.pool.valid)
-                        }
-                    } else { RoutingView().environmentObject(model) }
+                    RoutingView().environmentObject(model)
                     Divider()
                     HStack {
                         Spacer()
@@ -134,40 +100,17 @@ struct SourcesPage: View {
             .alert("删除来源？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
                 Button("取消", role: .cancel) { deleting = nil }
                 Button("删除", role: .destructive) {
-                    if let source = deleting {
-                        if let remote { modify { try remote.pool.remove(source) } }
-                        else { model.removeSource(source.id) }
-                    }
+                    if let source = deleting { model.removeSource(source.id) }
                     deleting = nil
                 }
-            } message: { Text(remote == nil ? "将移除此来源及其登录信息，用量记录保留。" : "提交修改后，服务器将移除此来源及其登录信息，用量记录保留。") }
-    }
-
-    private var importButton: some View {
-        Button("从本机导入…") { importing = true }.disabled(model.sources.isEmpty || model.metadataLoadFailed)
-    }
-
-    private func unavailableAccount(close: @escaping () -> Void) -> some View {
-        VStack(spacing: 14) { Text("来源配置已变更。请关闭后重新选择。"); Button("关闭", action: close) }.padding(24)
+            } message: { Text("将移除此来源及其登录信息，用量记录保留。") }
     }
 
     private var canEdit: Bool {
-        if let remote { return remote.pool.valid }
-        return model.running && !model.busy && !model.metadataLoadFailed
+        model.running && !model.busy && !model.metadataLoadFailed
     }
 
-    private func modify(_ action: () throws -> Void) {
-        do { try action(); editError = nil } catch { editError = error.localizedDescription }
-    }
     private var routingSummary: String {
-        if let remote {
-            let settings = remote.pool.draft.settings
-            if settings["mode"]?.string == "fixed" {
-                let fixed = sources.first { $0.id == settings["fixed_source_id"]?.string }
-                return "固定来源 · \(fixed?.name ?? "未选择")"
-            }
-            return settings["load_balance"]?.bool == true ? "自动切换 · 负载均衡" : "自动切换 · 按优先级分配"
-        }
         if model.routingMode == "fixed" { return "固定来源 · \(model.fixedName)" }
         return model.settings.loadBalanceEnabled ? "自动切换 · 负载均衡" : "自动切换 · 按优先级分配"
     }
@@ -180,7 +123,6 @@ struct SourcesPage: View {
     }
     private func addOfficial() {
         var source = Source.newOfficial()
-        if remote != nil { source.proxy = ProxyPolicy(mode: "system") }
         source.name = uniqueSourceName(source.name)
         editing = EditingSource(source: source, isNew: true)
     }
@@ -219,7 +161,7 @@ struct SourcesPage: View {
 
     private func sourceRow(_ source: Source, index: Int) -> some View {
         let expanded = expandedSources.contains(source.id)
-        let live = remote.map { $0.live(source) } ?? model.state(source.id)
+        let live = model.state(source.id)
         return HStack(alignment: .top, spacing: 12) {
             Text("\(index + 1)").font(AppTypography.caption.weight(.semibold)).monospacedDigit()
                 .foregroundStyle(.secondary).frame(width: 26, height: 26)
@@ -230,11 +172,9 @@ struct SourcesPage: View {
                 HStack(alignment: .center, spacing: 12) {
                     if source.official {
                         quotaSummary(source, quota: live["quota"])
-                        if let remote { RemoteSourceCards(source: source, live: live, remote: remote) { remoteAccount = remote.session(source) } }
-                        else { OfficialResetControl(source: source) }
+                        OfficialResetControl(source: source)
                     } else if source.supportsBalanceQuery {
-                        if let remote { RemoteSourceBalance(source: source, live: live, remote: remote) { remoteAccount = remote.session(source) } }
-                        else { APIBalanceView(sourceID: source.id) }
+                        APIBalanceView(sourceID: source.id)
                     } else {
                         Text(source.models.isEmpty ? (source.discoversModels ? "尚未获取模型" : "未限定模型") : "\(source.models.count) 个模型")
                             .font(AppTypography.caption).foregroundStyle(.secondary)
@@ -251,21 +191,13 @@ struct SourcesPage: View {
                 if let reason = live["last_error"].string {
                     InfoNote(text: reason, symbol: "exclamationmark.triangle", color: .orange)
                 }
-                if remote == nil, let error = model.modelErrors[source.id] {
+                if let error = model.modelErrors[source.id] {
                     InfoNote(text: error, symbol: "exclamationmark.triangle", color: .orange)
                 }
                 if expanded {
                     Divider()
                     if source.official {
-                        if let remote {
-                            HStack {
-                                if let plan = live["quota"]["plan_type"].string { Text(plan).foregroundStyle(.secondary) }
-                                Spacer()
-                                if remote.canLogin || remote.supports("official.refresh") {
-                                    Button("登录与额度…") { remoteLogin = remote.session(source) }.disabled(!remote.canUse(source))
-                                }
-                            }.controlSize(.small)
-                        } else { OfficialAccountView(source: source) }
+                        OfficialAccountView(source: source)
                     }
                     sourceDetails(source, live: live)
                 }
@@ -274,12 +206,11 @@ struct SourcesPage: View {
     }
 
     private func sourceHeader(_ source: Source, index: Int, live: JSONValue) -> some View {
-        let missingCredential = remote.map { $0.missingCredential(source) } ?? model.isMissingCredential(source)
-        let needsLogin = source.official && (missingCredential || (remote == nil && source.account_id == nil))
-        let takingOver = remote.map { $0.takingOver(source) } ?? (model.status["manual_route"]["source_id"].string == source.id)
-        let pending = remote.map { $0.pool.valid && !$0.savedIDs.contains(source.id) } ?? false
-        let health = pending ? "待提交" : needsLogin ? "需要登录" : missingCredential ? "缺少密钥" : healthLabel(live["health"].string)
-        let active = remote == nil ? model.sourceHasActivity(source.id) : (live["active_requests"].number ?? 0) > 0
+        let missingCredential = model.isMissingCredential(source)
+        let needsLogin = source.official && (missingCredential || source.account_id == nil)
+        let takingOver = model.status["manual_route"]["source_id"].string == source.id
+        let health = needsLogin ? "需要登录" : missingCredential ? "缺少密钥" : healthLabel(live["health"].string)
+        let active = model.sourceHasActivity(source.id)
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(source.name).font(AppTypography.sectionTitle).lineLimit(1).help(source.name)
@@ -292,30 +223,20 @@ struct SourcesPage: View {
             StatusPill(text: source.enabled ? health : "已停用",
                        color: sourceColor(source, live: live, needsCredential: needsLogin || missingCredential), active: active).fixedSize()
             if needsLogin {
-                if let remote {
-                    if remote.canLogin {
-                        Button("登录…") { remoteLogin = remote.session(source) }.buttonStyle(.borderedProminent).disabled(!remote.canUse(source))
-                    }
-                } else {
-                    Button("登录…") { model.login(source) }.buttonStyle(.borderedProminent)
-                        .disabled(!canEdit || model.loginFlow != nil)
-                }
+                Button("登录…") { model.login(source) }.buttonStyle(.borderedProminent)
+                    .disabled(!canEdit || model.loginFlow != nil)
             }
             Button(!source.official && missingCredential ? "填写 API Key…" : "编辑…") { editing = EditingSource(source: source, isNew: false) }
                 .accessibilityLabel("编辑来源 \(source.name)")
-                .disabled(remote != nil && !canEdit)
             Menu {
                 Button(source.enabled ? "停用来源" : "启用来源") {
-                    if let remote { modify { var changed = source; changed.enabled.toggle(); try remote.pool.stage(changed) } }
-                    else { model.toggle(source) }
+                    model.toggle(source)
                 }.disabled(!canEdit)
                 Button(source.showInCmux ? "在 cmux 中隐藏" : "在 cmux 中展示") {
-                    if let remote { modify { var changed = source; changed.show_in_cmux = !source.showInCmux; try remote.pool.stage(changed) } }
-                    else { model.toggleShowInCmux(source) }
+                    model.toggleShowInCmux(source)
                 }.disabled(!canEdit)
                 Divider()
-                if let remote { RemoteSourceRoutingActions(source: source, remote: remote) }
-                else { SourceRoutingActions(source: source) }
+                SourceRoutingActions(source: source)
                 Divider()
                 Button("提高优先级") { move(source, index: index, by: -1) }.disabled(index == 0 || !canEdit)
                 Button("降低优先级") { move(source, index: index, by: 1) }.disabled(index == sources.count - 1 || !canEdit)
@@ -329,20 +250,13 @@ struct SourcesPage: View {
     }
 
     private func move(_ source: Source, index: Int, by delta: Int) {
-        if let remote { modify { try remote.pool.move(source, by: delta) } }
-        else { model.move(IndexSet(integer: index), to: index + (delta > 0 ? 2 : -1)) }
+        model.move(IndexSet(integer: index), to: index + (delta > 0 ? 2 : -1))
     }
 
     private func quotaSummary(_ source: Source, quota: JSONValue) -> some View {
-        let windows: [QuotaWindow]
-        let referenceBelow: Bool
-        if remote != nil {
-            windows = quota["windows"].array.enumerated().map { QuotaWindow($0.element, index: $0.offset) }
-            referenceBelow = windows.count > 1
-        } else {
-            let overview = QuotaOverview(quota)
-            windows = overview.mainWindows; referenceBelow = overview.hasShortWindow
-        }
+        let overview = QuotaOverview(quota)
+        let windows = overview.mainWindows
+        let referenceBelow = overview.hasShortWindow
         return HStack(alignment: .top, spacing: 14) {
             if windows.isEmpty { Text("暂无额度数据").font(AppTypography.caption).foregroundStyle(.secondary) }
             ForEach(windows) { window in
@@ -359,7 +273,7 @@ struct SourcesPage: View {
                         .lineLimit(1).help(window.resetLabel)
                 }
             }
-            if remote == nil, model.refreshingQuotas.contains(source.id) {
+            if model.refreshingQuotas.contains(source.id) {
                 ProgressView().controlSize(.mini).help("正在更新额度")
             } else if quota["stale"].bool == true {
                 Image(systemName: "clock").font(AppTypography.small).foregroundStyle(.orange)
@@ -381,9 +295,7 @@ struct SourcesPage: View {
             LabeledContent("cmux 展示") {
                 Text(source.showInCmux ? "展示" : "隐藏")
             }
-            if remote != nil {
-                RemoteSourceMeasurements(source: source, live: live)
-            } else if live["admission"]["capacity_active_conversations"].number != nil || source.max_active_conversations != nil {
+            if live["admission"]["capacity_active_conversations"].number != nil || source.max_active_conversations != nil {
                 LabeledContent("对话容量") {
                     SourceCapacityLabel(source: source, admission: live["admission"], showsRoutingNote: true)
                 }
@@ -391,16 +303,7 @@ struct SourcesPage: View {
             HStack(spacing: 8) {
                 Text(source.models.isEmpty ? (source.discoversModels ? "尚未获取模型" : "未限定模型") : "\(source.models.count) 个模型")
                 Spacer()
-                if let remote {
-                    if remote.supports("models.list") {
-                        if source.discoversModels, remote.pool.valid {
-                            RemoteSourceModelRefresh(source: source, remote: remote)
-                        } else {
-                            Button("查询模型…") { remoteLogin = remote.session(source) }.buttonStyle(.borderless)
-                                .disabled(!remote.canUse(source) || remote.missingCredential(source))
-                        }
-                    }
-                } else if source.discoversModels {
+                if source.discoversModels {
                     if model.refreshingModels.contains(source.id) { ProgressView().controlSize(.mini) }
                     Button("刷新模型") { Task { await model.refreshModels(source.id) } }
                         .buttonStyle(.borderless)

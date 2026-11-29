@@ -22,16 +22,18 @@ struct ModelSettingsView: View {
     var body: some View { ModelSettingsPage(model: ModelPageData(local: model)) }
 }
 
-struct RemoteModelSettingsPage: View {
-    @ObservedObject var draft: RemotePreferencesDraft
-
-    var body: some View {
-        if let target = draft.target, let data = try? ModelPageData(remote: RemoteModelDraft(draft: draft, target: target)) {
-            ModelSettingsPage(model: data).id(target.generation)
-        } else {
-            InfoNote(text: "无法读取当前网关的模型配置。请刷新后重试。", color: .orange)
-        }
+private func readModelMetadata(_ url: URL) throws -> Data {
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+        throw AppError.message("请选择普通 JSON 文件。")
     }
+    let handle = try FileHandle(forReadingFrom: url)
+    defer { try? handle.close() }
+    let limit = 256 * 1024
+    let data = try handle.read(upToCount: limit + 1) ?? Data()
+    guard data.count <= limit else { throw AppError.message("模型能力 JSON 不能超过 256 KiB。") }
+    return data
 }
 
 private struct ModelSettingsPage: View {
@@ -51,7 +53,7 @@ private struct ModelSettingsPage: View {
     @State private var metadataError: String?
     @State private var selectionError: String?
     @State private var localUsage: [String: JSONValue]?
-    private var modelUsage: [String: JSONValue]? { model.remoteUsage ?? localUsage }
+    private var modelUsage: [String: JSONValue]? { localUsage }
     @State private var usageRefreshing = false
     @State private var usageError: String?
 
@@ -73,8 +75,6 @@ private struct ModelSettingsPage: View {
         Group {
             if let item = editing {
                 ModelEditor(model: model, modelID: item.id, isNew: item.isNew, onBack: { editing = nil })
-                    .onAppear { model.remote?.draft.modelEditorOpen = true }
-                    .onDisappear { model.remote?.draft.modelEditorOpen = false }
                     .id("\(item.id)-\(item.isNew)-\(item.returnToSourceID ?? "")")
             } else if viewMode == .byProvider,
                       let providerID = selectedSourceID,
@@ -91,7 +91,7 @@ private struct ModelSettingsPage: View {
                 mainPage
             }
         }
-        .task(id: model.running) { if model.remote == nil { await refreshInformation() } }
+        .task(id: model.running) { await refreshInformation() }
         .onChange(of: model.settings.sources.map(\.id)) { _, ids in
             if let selectedSourceID, !ids.contains(selectedSourceID) {
                 self.selectedSourceID = nil
@@ -111,7 +111,7 @@ private struct ModelSettingsPage: View {
                 metadataSelection = nil
             }
         } message: {
-            Text(model.remote == nil ? "清除全部本地导入的默认值，恢复使用已缓存的官方或内置能力。不会删除各模型单独设置的规则。" : "提交后清除远端导入的默认值，恢复使用已缓存的官方或内置能力。不会删除各模型单独设置的规则。")
+            Text("清除全部本地导入的默认值，恢复使用已缓存的官方或内置能力。不会删除各模型单独设置的规则。")
         }
         .sheet(isPresented: $showingMetadataHelp) { metadataHelp }
     }
@@ -386,13 +386,6 @@ private struct ModelSettingsPage: View {
 
     private func refreshInformation() async {
         guard model.running else { return }
-        if case let .remote(remote) = model.backend {
-            usageRefreshing = true
-            defer { usageRefreshing = false }
-            do { try await remote.draft.reloadModels(); usageError = nil }
-            catch { if !Task.isCancelled { usageError = "无法刷新远端模型信息。" } }
-            return
-        }
         guard case let .local(local) = model.backend else { return }
         await local.refreshModelInformation()
         guard !Task.isCancelled else { return }
@@ -416,18 +409,6 @@ private struct ModelSettingsPage: View {
         Task {
             defer { updatingMetadata = false }
             do {
-                if case let .remote(remote) = selection {
-                    guard remote.canStageMetadata else { throw RemoteConsoleError.invalid }
-                    let catalog: RemoteConsoleMetadataFile?
-                    if let file {
-                        catalog = try await Task.detached(priority: .utility) {
-                            try RemoteConsoleMetadataFile(data: readModelMetadata(file))
-                        }.value
-                    } else { catalog = nil }
-                    guard remote.canStageMetadata else { throw RemoteConsoleError.invalid }
-                    remote.draft.stageMetadata(catalog)
-                    return
-                }
                 guard case let .local(local) = selection else { return }
                 let payload: JSONValue
                 if let file {
@@ -444,8 +425,7 @@ private struct ModelSettingsPage: View {
                 await local.refreshModelInformation()
                 metadataNotice = file == nil ? "已恢复默认模型能力。" : "已更新 \(Int(result["count"].number ?? 0)) 个模型的能力，无需重启。"
             } catch {
-                if case .remote = selection { metadataError = "文件无效或网关已改变。仅接受模型能力 JSON。" }
-                else { metadataError = error.localizedDescription }
+                metadataError = error.localizedDescription
             }
         }
     }
@@ -588,19 +568,13 @@ private struct ProviderModelsEditor: View {
     }
 
     private func canRefresh(_ source: Source) -> Bool {
-        model.running && !model.busy && !isRefreshing(source) && model.canDiscover &&
-            (model.remote.map { RemotePoolDraft($0.draft, target: $0.target).isSavedDestination(source) } ?? (!source.official || source.account_id != nil))
+        model.running && !model.busy && !isRefreshing(source) && model.canDiscover && (!source.official || source.account_id != nil)
     }
 
     private func refreshModels(_ source: Source) async {
         guard canRefresh(source) else { return }
         switch model.backend {
         case let .local(local): await local.refreshModels(source.id)
-        case let .remote(remote):
-            discovering = true; error = nil
-            defer { discovering = false }
-            do { try await remote.discover(source) }
-            catch { if !Task.isCancelled { self.error = "未能刷新此供应商的模型，已保留现有设置。" } }
         }
     }
 
@@ -678,9 +652,9 @@ private struct ModelEditor: View {
                 Button("恢复默认值") {
                     customPolicy = isNew; customSources = false; sourceIDs = []; sourceSelectionInitialized = false; clients = ModelClient.allCases
                     customCompaction = false; threshold = ""; window = ""
-                }.help(model.remote == nil ? "将草稿恢复为默认值，保存后才会生效。" : "将草稿恢复为默认值，提交后才会生效。")
+                }.help("将草稿恢复为默认值，保存后才会生效。")
                 Spacer()
-                Text(model.remote == nil ? "保存后应用规则。" : "保存到草稿后，返回并提交修改。")
+                Text("保存后应用规则。")
                     .font(AppTypography.caption).foregroundStyle(.secondary)
                 Button(saving ? "保存中…" : isNew && savedModelID == nil ? "添加模型" : "保存模型设置") { save() }
                     .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)

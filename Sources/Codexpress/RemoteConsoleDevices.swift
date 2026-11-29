@@ -4,7 +4,7 @@ import SwiftUI
 @MainActor
 struct RemoteConsoleDevices: View {
     @EnvironmentObject private var management: RemoteGatewayManagement
-    let target: RemoteConsoleTarget
+    let target: RemoteUserTarget
     @State private var purpose: RemoteIngressPurpose = .codex
     @State private var devices: [RemoteConsoleDevice]?
     @State private var deviceRecord: RemoteIngressKeys.Record?
@@ -29,10 +29,10 @@ struct RemoteConsoleDevices: View {
         }
         var detail: String {
             switch self {
-            case .issue: "密钥保存在这台 Mac。持有者可使用此网关的全部推理入口。"
+            case .issue: "密钥保存在这台 Mac，仅限当前用户使用此网关的全部推理入口。"
             case .other(let name): "设备：\(name)。密钥只在本次交付时可复制，之后无法找回。"
             case .revoke(let device): "\(device.name)（\(device.id)）将无法再使用此密钥。"
-            case .discard(let name): "请确认设备列表中没有“\(name)”。清除本机记录不会签发或撤销任何密钥。"
+            case .discard(let name): "请确认我的设备列表中没有“\(name)”。清除本机记录不会签发或撤销任何密钥。"
             }
         }
     }
@@ -65,7 +65,7 @@ struct RemoteConsoleDevices: View {
     }
 
     private var connectionCard: some View {
-        SettingsCard("客户端接入", subtitle: "选择客户端，将地址和密钥分别填入 Base URL 和 API Key。", symbol: "cable.connector") {
+        SettingsCard("客户端接入", subtitle: "选择客户端，将地址和当前用户的设备密钥分别填入 Base URL 和 API Key。", symbol: "cable.connector") {
             Picker("客户端用途", selection: $purpose) {
                 ForEach(RemoteIngressPurpose.allCases, id: \.self) { Text($0.title).tag($0) }
             }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 490).disabled(busy)
@@ -88,26 +88,26 @@ struct RemoteConsoleDevices: View {
                         .disabled(busy || devices?.contains { $0.name == pending.name } != false)
                 }
             } else {
-                SettingRow(title: "通用 API Key", subtitle: keysVerified ? "这台 Mac 尚未签发推理密钥。" : "尚未核实本机密钥。") {
+                SettingRow(title: "通用 API Key", subtitle: keysVerified ? "这台 Mac 尚未为当前用户签发推理密钥。" : "尚未核实本机密钥。") {
                     Button("签发密钥…") { confirmation = .issue }.buttonStyle(.borderedProminent)
                         .disabled(busy || !keysVerified || !management.capabilities.contains("device.issue"))
                 }
             }
-            Text("四个推理入口共用这把设备密钥。切换客户端只需更换地址；撤销后四个入口同时失效。")
+            Text("四个推理入口共用这把设备密钥，配额与用量均计入当前用户。切换客户端只需更换地址；撤销后四个入口同时失效。")
                 .font(AppTypography.caption).foregroundStyle(.secondary)
             if purpose == .omp {
                 Divider()
-                SettingRow(title: "本机 OMP 扩展", subtitle: "扩展自动连接当前网关，无需复制密钥。") { Button("本机 OMP 接入…") { showingOMP = true } }
+                SettingRow(title: "本机 OMP 扩展", subtitle: "扩展自动连接当前用户对应的网关配置，无需复制密钥。") { Button("本机 OMP 接入…") { showingOMP = true } }
             }
         }
     }
 
     private var devicesCard: some View {
-        SettingsCard("已授权设备", subtitle: "服务器只提供设备信息，不回显密钥。", symbol: "laptopcomputer.and.iphone", accessory: {
+        SettingsCard("我的设备", subtitle: "仅显示当前用户名下的设备；服务器不回显密钥。", symbol: "laptopcomputer.and.iphone", accessory: {
             Button("刷新列表") { refresh() }.disabled(busy)
         }) {
             if let devices {
-                if devices.isEmpty { Text("尚无已授权设备").foregroundStyle(.secondary) }
+                if devices.isEmpty { Text("当前用户名下暂无已授权设备").foregroundStyle(.secondary) }
                 ForEach(devices) { device in
                     SettingRow(title: device.name, subtitle: device.id) {
                         Button("撤销…", role: .destructive) { confirmation = .revoke(device) }
@@ -124,7 +124,7 @@ struct RemoteConsoleDevices: View {
                     }
                 }
             } else {
-                SettingRow(title: "添加其他设备", subtitle: "为另一台设备签发独立密钥。") {
+                SettingRow(title: "添加其他设备", subtitle: "为另一台设备签发归属当前用户的独立密钥。") {
                     HStack {
                         TextField("设备名称", text: $deviceName).textFieldStyle(.roundedBorder).frame(maxWidth: 180)
                         Button("签发…") { confirmation = .other(trimmedName) }
@@ -148,7 +148,7 @@ struct RemoteConsoleDevices: View {
             catch {
                 guard operationID == id, target.current else { return }
                 devices = nil; deviceRecord = nil; keysVerified = false
-                self.error = "未能确认设备操作。请刷新列表核对结果，不要直接重复签发。"
+                self.error = (error as? LocalizedError)?.errorDescription ?? "未能确认设备操作。请刷新列表核对结果，不要直接重复签发。"
             }
         }
     }
@@ -166,7 +166,7 @@ struct RemoteConsoleDevices: View {
         guard activeIDs.count == listed.count else { throw RemoteConsoleError.invalid }
         devices = listed
         if let handoff, !activeIDs.contains(handoff.id) { self.handoff = nil }
-        do { deviceRecord = try management.ingressKeys(for: target.pool).verified(activeIDs: activeIDs); keysVerified = true }
+        do { deviceRecord = try management.ingressKeys(for: target.snapshot).verified(activeIDs: activeIDs); keysVerified = true }
         catch { deviceRecord = nil; keysVerified = false; self.error = "无法安全读取本机设备密钥。请检查状态目录和密钥文件权限。" }
         return listed
     }
@@ -178,7 +178,7 @@ struct RemoteConsoleDevices: View {
             switch action {
             case .issue:
                 guard keysVerified, deviceRecord == nil else { return }
-                let store = try management.ingressKeys(for: target.pool)
+                let store = try management.ingressKeys(for: target.snapshot)
                 let name = try store.reserve()
                 let credential = try await issue(name, listed: listed)
                 guard target.current else { throw CancellationError() }
@@ -192,7 +192,7 @@ struct RemoteConsoleDevices: View {
                 let result = try await target.call("device.revoke", ["id": .string(device.id), "confirm": .bool(true)])
                 guard result["revoked"].bool == true else { throw RemoteConsoleError.invalid }
             case .discard(let name):
-                try management.ingressKeys(for: target.pool).discardUnconfirmed(reservation: name, listed: listed)
+                try management.ingressKeys(for: target.snapshot).discardUnconfirmed(reservation: name, listed: listed)
             }
             try await reload(id)
         }

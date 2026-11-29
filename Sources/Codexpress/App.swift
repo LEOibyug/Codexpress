@@ -20,7 +20,7 @@ private struct ManagementMenuIcon: View {
     @ObservedObject var model: AppModel
     @ObservedObject var management: RemoteGatewayManagement
     var body: some View {
-        GatewayMenuIcon(running: management.remoteSelected ? management.snapshot != nil : model.running,
+        GatewayMenuIcon(running: management.remoteSelected ? management.userSnapshot != nil : model.running,
                         active: !management.remoteSelected && model.gatewayHasActivity)
     }
 }

@@ -1,74 +1,106 @@
 import AppKit
 import SwiftUI
 
+func remoteTimezoneLabel(_ offsetMinutes: Int) -> String {
+    if offsetMinutes == 0 { return "UTC" }
+    let sign = offsetMinutes >= 0 ? "+" : "-"
+    let absMin = abs(offsetMinutes)
+    let hours = absMin / 60
+    let mins = absMin % 60
+    return mins == 0 ? "UTC\(sign)\(hours)" : String(format: "UTC%@%d:%02d", sign, hours, mins)
+}
+
+func remoteMoney(_ amount: Double) -> String {
+    let digits = amount != 0 && abs(amount) < 0.01 ? 4 : 2
+    return "$" + amount.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).precision(.fractionLength(digits)))
+}
+
+struct RemoteMenuUser {
+    enum StatusKind {
+        case normal, exceeded, expired, disabled
+        var color: Color {
+            switch self {
+            case .normal: AppPalette.accountHealthy
+            case .exceeded, .expired: .orange
+            case .disabled: .secondary
+            }
+        }
+    }
+
+    let userName: String
+    let statusText: String
+    let statusKind: StatusKind
+    let activeRequests: Int
+    let maxConcurrent: Int?
+    let rpm: Int?
+    let dailyUSD: Double
+    let dailyUSDLimit: Double?
+    let monthlyUSD: Double
+    let monthlyUSDLimit: Double?
+    let timezoneLabel: String
+
+    init(_ snapshot: RemoteUserSnapshot) {
+        let u = snapshot.user
+        userName = u.name
+        if !u.enabled {
+            statusText = "已停用"
+            statusKind = .disabled
+        } else if u.expired {
+            statusText = "已过期"
+            statusKind = .expired
+        } else if u.quotaExceeded {
+            statusText = "已超限"
+            statusKind = .exceeded
+        } else {
+            statusText = "正常"
+            statusKind = .normal
+        }
+        activeRequests = u.activeRequests
+        maxConcurrent = u.limits.maxConcurrentRequests
+        rpm = u.limits.rpm
+        dailyUSD = u.totals.dailyUSD
+        dailyUSDLimit = u.limits.dailyUSD
+        monthlyUSD = u.totals.monthlyUSD
+        monthlyUSDLimit = u.limits.monthlyUSD
+        timezoneLabel = remoteTimezoneLabel(u.timezoneOffsetMinutes)
+    }
+}
+
 struct RemoteGatewayMenuHost: View {
     @EnvironmentObject private var management: RemoteGatewayManagement
 
     var body: some View {
-        let pool = management.snapshot.flatMap { $0.loadID == management.targetGeneration ? $0 : nil }
-        RemoteGatewayMenu(endpoint: management.endpoint, pool: pool.map { RemoteMenuPool($0, runtime: management.runtimeData) },
-                          fetchedAt: management.fetchedAt, busy: management.busy, message: management.message,
-                          refresh: refresh, openPage: { page in
-                              if management.remoteSelected { AppDelegate.current?.showSettings(destination: page) }
-                          })
-            .background(WindowOpenRefresh(refresh: refresh))
-    }
-
-    private func refresh() { Task { await management.refresh() } }
-}
-
-struct RemoteMenuPool {
-    struct Row: Identifiable {
-        let source: RemotePoolSource
-        let health: String?
-        let activeRequests: Int?
-        let balance: String?
-        let quotas: [QuotaWindow]
-        let accountStale: Bool
-        var id: String { source.id }
-
-        init(_ source: RemotePoolSource, live: JSONValue) {
-            self.source = source
-            switch live["health"].string {
-            case let value? where ["ready", "cooldown", "exhausted", "auth_required", "proxy_error"].contains(value): health = value
-            default: health = nil
+        let user = management.userSnapshot
+            .flatMap { $0.loadID == management.targetGeneration ? $0 : nil }
+            .map(RemoteMenuUser.init)
+        RemoteGatewayMenu(
+            endpoint: management.endpoint,
+            user: user,
+            fetchedAt: management.fetchedAt,
+            busy: management.busy,
+            legacyTokenMigrationRequired: management.legacyTokenMigrationRequired,
+            message: management.message ?? management.ompMessage,
+            refresh: refresh,
+            openPage: { page in
+                if management.remoteSelected { AppDelegate.current?.showSettings(destination: page) }
             }
-            activeRequests = live["active_requests"].number.flatMap { $0 >= 0 ? Int(exactly: $0) : nil }
-            let amount = live["balance"]
-            if source.kind == "api", let value = amount["amount"].number, value.isFinite,
-               let currency = amount["currency"].string, !currency.isEmpty {
-                balance = (amount["estimated"].bool == true ? "估算余额 " : "余额 ") + balanceMoney(value, currency: currency)
-            } else { balance = nil }
-            let quota = live["quota"]
-            quotas = source.kind == "official" ? Array(QuotaOverview(quota).windows.lazy.filter { $0.remaining != nil }.prefix(2)) : []
-            accountStale = (source.kind == "official" ? quota : amount)["stale"].bool == true
-        }
+        )
+        .background(WindowOpenRefresh(refresh: refresh))
     }
 
-    let count: Int
-    let routing: String
-    let inflight: Int?
-    let rows: [Row]
-
-    init(_ pool: RemotePoolSnapshot, runtime: Data?) {
-        count = pool.sources.count
-        if pool.mode == "fixed" {
-            routing = "固定来源 · " + (pool.sources.first { $0.id == pool.fixedSourceID }?.name ?? "未指定")
-        } else { routing = "来源池 · 自动切换" }
-        let data = runtime.flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
-        inflight = data?["inflight"].number.flatMap { $0 >= 0 ? Int(exactly: $0) : nil }
-        let live = (data?["sources"].array ?? []).reduce(into: [String: JSONValue]()) { index, record in
-            if let id = record["id"].string { index[id] = record }
+    private func refresh() {
+        if !management.legacyTokenMigrationRequired {
+            Task { await management.refresh() }
         }
-        rows = pool.sources.sorted { $0.priority < $1.priority }.prefix(4).map { Row($0, live: live[$0.id] ?? .null) }
     }
 }
 
 struct RemoteGatewayMenu: View {
     let endpoint: String
-    let pool: RemoteMenuPool?
+    let user: RemoteMenuUser?
     let fetchedAt: Date?
     let busy: Bool
+    let legacyTokenMigrationRequired: Bool
     let message: String?
     let refresh: () -> Void
     let openPage: (SettingsPage) -> Void
@@ -78,106 +110,85 @@ struct RemoteGatewayMenu: View {
         return url.port.map { "\(host):\($0)" } ?? host
     }
 
-    private var stale: Bool { fetchedAt.map { pool == nil || Date().timeIntervalSince($0) > 60 } ?? false }
+    private var stale: Bool { fetchedAt.map { user == nil || Date().timeIntervalSince($0) > 60 } ?? false }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack(spacing: 9) {
-                Image(systemName: "network").font(.system(size: 16, weight: .medium)).foregroundStyle(Color.accentColor)
+                Image(systemName: "person.crop.circle").font(.system(size: 16, weight: .medium)).foregroundStyle(Color.accentColor)
                     .frame(width: 34, height: 34)
                     .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 9))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("远端网关").font(AppTypography.sectionTitle)
+                    Text(user?.userName ?? "远端网关").font(AppTypography.sectionTitle)
                     Text(host).font(AppTypography.small).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(host)
                 }
                 Spacer(minLength: 4)
-                if pool != nil {
-                    StatusPill(text: stale ? "待刷新" : "已连接", color: stale ? .orange : AppPalette.accountHealthy, compact: true)
-                } else if busy { StatusPill(text: "连接中", color: .accentColor, compact: true) }
-                else { StatusPill(text: "未连接", color: .orange, compact: true) }
+                if legacyTokenMigrationRequired {
+                    StatusPill(text: "需更新密钥", color: .orange, compact: true)
+                } else if let user {
+                    StatusPill(text: stale ? "待刷新" : user.statusText, color: stale ? .orange : user.statusKind.color, compact: true)
+                } else if busy {
+                    StatusPill(text: "连接中", color: .accentColor, compact: true)
+                } else {
+                    StatusPill(text: "未连接", color: .orange, compact: true)
+                }
             }
+
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Label(pool?.routing ?? "路由策略未知", systemImage: "arrow.triangle.branch").lineLimit(1)
-                        if let count = pool?.inflight { Text("· \(count) 个请求").foregroundStyle(.secondary).fixedSize() }
-                    }.font(AppTypography.caption.weight(.medium))
+                    if let user {
+                        HStack(spacing: 6) {
+                            let conc = user.maxConcurrent.map { "\(user.activeRequests)/\($0)" } ?? "\(user.activeRequests)/不限"
+                            Label("并发 \(conc)", systemImage: "bolt.horizontal")
+                            if let rpm = user.rpm { Text("· \(rpm) 次/分").foregroundStyle(.secondary) }
+                        }.font(AppTypography.caption.weight(.medium)).monospacedDigit()
+                    } else {
+                        Text(legacyTokenMigrationRequired ? "请切换为用户密钥（cxu-）" : "尚未获取账号状态")
+                            .font(AppTypography.caption.weight(.medium))
+                    }
                     if let fetchedAt {
                         Text("上次更新 \(fetchedAt.formatted(date: Calendar.current.isDateInToday(fetchedAt) ? .omitted : .abbreviated, time: .standard))")
                             .font(.caption).foregroundStyle(stale ? Color.orange : .secondary)
-                    } else { Text("尚未获取快照").font(.caption).foregroundStyle(.secondary) }
+                    }
                 }
                 Spacer(minLength: 3)
                 Button(action: refresh) { Label("刷新", systemImage: "arrow.clockwise") }
-                    .buttonStyle(.bordered).controlSize(.small).disabled(busy || endpoint.isEmpty)
-                    .help("刷新远端网关状态和来源池")
+                    .buttonStyle(.bordered).controlSize(.small).disabled(busy || endpoint.isEmpty || legacyTokenMigrationRequired)
+                    .help("刷新当前用户配额与设备状态")
             }.padding(10).background(AppPalette.well, in: RoundedRectangle(cornerRadius: 9))
-            VStack(spacing: 7) {
-                HStack {
-                    Text("来源池").font(AppTypography.caption.weight(.semibold))
-                    Spacer()
-                    let link = pool.flatMap { $0.count > 4 ? "查看全部 \($0.count) 个" : nil } ?? "管理来源"
-                    Button(link) { openPage(.sources) }
-                        .buttonStyle(.link).font(AppTypography.small)
-                }.padding(.horizontal, 2)
-                VStack(alignment: .leading, spacing: 0) {
-                    if let pool, !pool.rows.isEmpty {
-                        ForEach(pool.rows) { row in
-                            if row.id != pool.rows.first?.id { Divider() }
-                            sourceRow(row)
-                        }
-                    } else {
-                        Label(pool == nil ? "尚无已验证的来源信息" : "远端尚未添加来源", systemImage: "square.stack.3d.up")
-                            .font(AppTypography.small).foregroundStyle(.secondary).padding(.vertical, 12)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 11).cardSurface()
+
+            if let user {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("个人配额").font(AppTypography.caption.weight(.semibold))
+                        Spacer()
+                        Text("重置时区 \(user.timezoneLabel)").font(.caption).foregroundStyle(.secondary)
+                    }.padding(.horizontal, 2)
+                    VStack(alignment: .leading, spacing: 7) {
+                        quotaRow("今日费用", used: user.dailyUSD, limit: user.dailyUSDLimit)
+                        Divider()
+                        quotaRow("本月费用", used: user.monthlyUSD, limit: user.monthlyUSDLimit)
+                    }.padding(11).cardSurface()
+                }
             }
+
             if let message { InfoNote(text: message, color: .orange) }
             Divider()
             HStack(spacing: 12) {
                 Button { openPage(.overview) } label: { Label("概览", systemImage: "macwindow") }
-                Button { openPage(.connections) } label: { Label("接入", systemImage: "cable.connector") }
+                Button { openPage(.connections) } label: { Label("我的设备", systemImage: "cable.connector") }
+                Button { openPage(.usage) } label: { Label("我的用量", systemImage: "chart.bar.xaxis") }
                 Spacer(minLength: 4)
-                Button { openPage(.usage) } label: { Image(systemName: "chart.bar.xaxis") }
-                    .help("查看远端用量").accessibilityLabel("查看远端用量")
-                Button { openPage(.general) } label: { Image(systemName: "gearshape") }
-                    .help("远端设置").accessibilityLabel("远端设置")
                 Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q").foregroundStyle(.secondary)
             }.buttonStyle(.borderless).font(AppTypography.small)
         }.padding(16).frame(width: 364).background(.regularMaterial)
     }
 
-    private func sourceRow(_ row: RemoteMenuPool.Row) -> some View {
-        let source = row.source
-        let health = source.enabled ? row.health.map(healthLabel) ?? "状态未知" : "已停用"
-        let kind = switch source.kind {
-        case "official": "官方账号"
-        case "api": "Responses API"
-        case "openai": "OpenAI API Platform"
-        case "google": "Google AI Studio"
-        default: "其他来源"
-        }
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                let color = !source.enabled || row.health == nil ? Color.secondary : row.health == "ready" ? AppPalette.accountHealthy : .orange
-                Circle().fill(color).frame(width: 6, height: 6)
-                Text(source.name).font(AppTypography.caption.weight(.semibold)).lineLimit(1).help(source.name)
-                Spacer(minLength: 4)
-                Text(health).font(.caption).foregroundStyle(.secondary)
-            }
-            HStack(spacing: 5) {
-                Text(kind)
-                if let active = row.activeRequests { Text("· 并发 \(active)").monospacedDigit() }
-            }.font(.caption).foregroundStyle(.secondary).padding(.leading, 12)
-            if row.balance != nil || !row.quotas.isEmpty {
-                HStack(spacing: 9) {
-                    if let balance = row.balance { Text(balance) }
-                    ForEach(row.quotas) { quota in
-                        Text("\(quota.title)剩余 \(quota.remainingLabel)").foregroundStyle(AccountLevel.quota(quota.remaining).color)
-                    }
-                    if row.accountStale { Image(systemName: "clock").foregroundStyle(.orange).help("显示上次获取的数值").accessibilityLabel("上次数值") }
-                }.font(AppTypography.small.weight(.medium)).monospacedDigit().lineLimit(1).padding(.leading, 12)
-            }
-        }.padding(.vertical, 8).accessibilityElement(children: .combine)
+    private func quotaRow(_ title: String, used: Double, limit: Double?) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.secondary)
+            Spacer()
+            Text("\(remoteMoney(used)) / \(limit.map(remoteMoney) ?? "不限")").monospacedDigit().fontWeight(.medium)
+        }.font(AppTypography.small)
     }
 }

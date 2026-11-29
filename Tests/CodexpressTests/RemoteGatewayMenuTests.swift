@@ -3,37 +3,69 @@ import XCTest
 
 @MainActor
 final class RemoteGatewayMenuTests: XCTestCase {
-    private let pool = RemotePoolSnapshot(instanceID: "menu-fixture", revision: "r1", mode: "fixed", fixedSourceID: "fixed", sources: [
-        .init(id: "fixed", name: "归档服务", kind: "api", enabled: true, priority: 5),
-        .init(id: "legacy", name: "兼容来源", kind: "api", enabled: true, priority: 3),
-        .init(id: "account", name: "团队官方账户", kind: "official", enabled: true, priority: 1),
-        .init(id: "standby", name: "备用服务", kind: "api", enabled: false, priority: 4),
-        .init(id: "paid", name: "计费服务", kind: "api", enabled: true, priority: 2)
-    ])
-    private let runtime = Data(#"""
-        {"sources":[
-          {"id":"paid","health":"ready","active_requests":0,"balance":{"amount":12.5,"currency":"USD","estimated":true}},
-          {"id":"standby","health":"cooldown"},
-          {"id":"account","health":"ready","active_requests":2,"quota":{"windows":[{"name":"primary","window_seconds":18000,"used_percent":20},{"name":"secondary","window_seconds":604800,"used_percent":67}]}}
-        ]}
-        """#.utf8)
+    private func makeSnapshot(
+        name: String = "张三",
+        enabled: Bool = true,
+        expired: Bool = false,
+        quotaExceeded: Bool = false,
+        timezoneOffsetMinutes: Int = 480
+    ) -> RemoteUserSnapshot {
+        RemoteUserSnapshot(
+            instanceID: "menu-fixture",
+            version: "0.4.0",
+            user: RemoteUserProfile(
+                id: "u1",
+                name: name,
+                enabled: enabled,
+                expiresAt: nil,
+                expired: expired,
+                limits: RemoteUserLimits(
+                    maxConcurrentRequests: 4,
+                    rpm: 60,
+                    dailyUSD: 10.0,
+                    monthlyUSD: 100.0,
+                    totalUSD: nil,
+                    dailyTokens: 500_000,
+                    monthlyTokens: nil
+                ),
+                activeRequests: 2,
+                totals: RemoteUserTotals(
+                    dailyUSD: 3.25,
+                    monthlyUSD: 28.5,
+                    totalUSD: 80.0,
+                    dailyTokens: 12000,
+                    monthlyTokens: 90000,
+                    totalTokens: 250000
+                ),
+                dayStart: 1000,
+                nextDayStart: 87400,
+                monthStart: 0,
+                nextMonthStart: 2592000,
+                timezoneOffsetMinutes: timezoneOffsetMinutes,
+                quotaExceeded: quotaExceeded
+            ),
+            loadID: UUID()
+        )
+    }
 
-    func testPreviewJoinsByIDAndDoesNotInventMissingMeasurements() throws {
-        let preview = RemoteMenuPool(pool, runtime: runtime)
-        XCTAssertEqual(preview.rows.map(\.id), ["account", "paid", "legacy", "standby"])
-        XCTAssertEqual(preview.count, 5)
-        XCTAssertEqual(preview.routing, "固定来源 · 归档服务")
-        XCTAssertEqual(preview.rows[0].quotas.compactMap(\.remaining), [80, 33])
-        XCTAssertEqual(preview.rows[0].activeRequests, 2)
-        XCTAssertEqual(preview.rows[1].activeRequests, 0)
-        XCTAssertTrue(try XCTUnwrap(preview.rows[1].balance).hasPrefix("估算余额"))
-        let legacy = preview.rows[2]
-        XCTAssertNil(legacy.health)
-        XCTAssertNil(legacy.activeRequests)
-        XCTAssertNil(legacy.balance)
-        XCTAssertFalse(preview.rows[3].source.enabled)
-        XCTAssertEqual(preview.rows[3].health, "cooldown")
-        let oldServer = RemoteMenuPool(pool, runtime: nil)
-        XCTAssertTrue(oldServer.rows.allSatisfy { $0.quotas.isEmpty && $0.balance == nil && $0.activeRequests == nil })
+    func testUserMenuProjectsStatusLimitsAndTimezone() {
+        let normal = RemoteMenuUser(makeSnapshot())
+        XCTAssertEqual(normal.userName, "张三")
+        XCTAssertEqual(normal.statusText, "正常")
+        XCTAssertEqual(normal.activeRequests, 2)
+        XCTAssertEqual(normal.maxConcurrent, 4)
+        XCTAssertEqual(normal.rpm, 60)
+        XCTAssertEqual(normal.dailyUSD, 3.25)
+        XCTAssertEqual(normal.dailyUSDLimit, 10.0)
+        XCTAssertEqual(normal.monthlyUSD, 28.5)
+        XCTAssertEqual(normal.monthlyUSDLimit, 100.0)
+        XCTAssertEqual(normal.timezoneLabel, "UTC+8")
+
+        XCTAssertEqual(RemoteMenuUser(makeSnapshot(quotaExceeded: true)).statusText, "已超限")
+        XCTAssertEqual(RemoteMenuUser(makeSnapshot(expired: true, quotaExceeded: true)).statusText, "已过期")
+        XCTAssertEqual(RemoteMenuUser(makeSnapshot(enabled: false, expired: true)).statusText, "已停用")
+        XCTAssertEqual(RemoteMenuUser(makeSnapshot(timezoneOffsetMinutes: 0)).timezoneLabel, "UTC")
+        XCTAssertEqual(RemoteMenuUser(makeSnapshot(timezoneOffsetMinutes: -480)).timezoneLabel, "UTC-8")
+        XCTAssertEqual(RemoteMenuUser(makeSnapshot(timezoneOffsetMinutes: 330)).timezoneLabel, "UTC+5:30")
     }
 }

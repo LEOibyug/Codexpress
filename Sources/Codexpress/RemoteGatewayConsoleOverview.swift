@@ -2,101 +2,99 @@ import SwiftUI
 
 struct RemoteConsoleOverview: View {
     @EnvironmentObject private var management: RemoteGatewayManagement
-    let target: RemoteConsoleTarget
-    @State private var runtime: [String: JSONValue] = [:]
-    @State private var operations: JSONValue = .null
-    @State private var events: [JSONValue] = []
-    @State private var failed = false
-    @State private var busy = false
-    @State private var accounts: RemoteConsoleAccountSession?
+    let target: RemoteUserTarget
+    @State private var showingOMP = false
+
+    private var user: RemoteUserProfile { target.snapshot.user }
+
+    private var statusBadge: (text: String, color: Color) {
+        if !user.enabled { return ("已停用", .secondary) }
+        if user.expired { return ("已过期", .orange) }
+        if user.quotaExceeded { return ("已超限", .orange) }
+        return ("正常", AppPalette.accountHealthy)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppMetrics.sectionSpacing) {
-            if failed { InfoNote(text: "无法确认远端操作。请先刷新状态再决定是否操作。", color: .orange) }
-            SettingsCard("来源余量与手动分配", symbol: "arrow.triangle.branch") {
-                if let id = operations["manual_route"]["id"].string {
-                    let sourceID = operations["manual_route"]["source_id"].string
-                    HStack {
-                        Text("正在尝试接管：\(target.pool.sources.first { $0.id == sourceID }?.name ?? "已移除来源")")
-                        Spacer(); Button("停止接管") { act("routing.cancel", ["id": .string(id)]) }
-                    }.disabled(busy)
-                }
-                if target.pool.sources.isEmpty { Text("尚无远端来源").foregroundStyle(.secondary) }
-                ForEach(target.pool.sources) { source in
-                    Divider()
-                    sourceRow(source)
-                }
-            }
-            if let running = operations["scheduler"]["running"].bool {
-                let schedule = operations["scheduler"]
-                SettingsCard("服务器后台维护", symbol: "clock") {
-                    LabeledContent("状态", value: running ? "正在刷新" : "等待下次刷新")
-                    if let last = schedule["last_finished_at"].number, last > 0 { LabeledContent("最近完成", value: timestampLabel(.number(last))) }
-                    if let completed = schedule["completed"].number, let failed = schedule["failed"].number {
-                        LabeledContent("已完成 / 失败", value: usageCount(completed) + " / " + usageCount(failed))
-                    }
-                }
-            }
-            if !events.isEmpty {
-                SettingsCard("服务器通知", symbol: "bell") {
-                    ForEach(Array(events.enumerated()), id: \.offset) { _, event in
-                        if let id = event["id"].string {
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(event["title"].string ?? "网关通知")
-                                    if let sourceID = event["source_id"].string, let source = target.pool.sources.first(where: { $0.id == sourceID }) {
-                                        Text(source.name).font(.caption)
-                                    }
-                                    Text(event["body"].string ?? "").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer(); Button("标为已读") { act("notifications.ack", ["ids": .array([.string(id)])]) }.disabled(busy)
-                            }
-                        }
-                    }
-                }
-            }
-        }.task(id: management.fetchedAt) {
-            let live = management.runtimeData.flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
-            runtime = (live?["sources"].array ?? []).reduce(into: [:]) { if let id = $1["id"].string { $0[id] = $1 } }
-            await load()
+            accountCard
+            quotaCard
+            clientCard
         }
-        .sheet(item: $accounts) { RemoteConsoleAccount(session: $0) }
-    }
-
-    private func sourceRow(_ source: RemotePoolSource) -> some View {
-        let live = runtime[source.id] ?? .null
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(source.name).font(.headline); Spacer()
-                Button(source.kind == "official" ? "额度与卡片…" : "余额详情…") { accounts = .init(target: target, source: source) }
-            }
-            if source.kind == "official" {
-                ForEach(QuotaOverview(live["quota"]).mainWindows) { window in
-                    LabeledContent(window.title, value: "\(window.remainingLabel) · \(window.resetLabel)")
-                }
-            } else if let amount = live["balance"]["amount"].number, let currency = live["balance"]["currency"].string {
-                LabeledContent(live["balance"]["estimated"].bool == true ? "估算余额" : "余额", value: balanceMoney(amount, currency: currency))
-            } else { Text("尚无余额数据").foregroundStyle(.secondary) }
-            HStack {
-                Button("尝试接管") { act("routing.try", ["source_id": .string(source.id)]) }
-                    .disabled(!source.enabled || live["health"].string == "exhausted")
-                if ["cooldown", "proxy_error"].contains(live["health"].string ?? "") {
-                    Button("解除冷却") { act("routing.recover", ["source_id": .string(source.id)]) }.disabled(!source.enabled)
-                }
-            }.disabled(busy)
+        .sheet(isPresented: $showingOMP) {
+            VStack(alignment: .trailing, spacing: 0) {
+                OMPSettingsView()
+                Button("完成") { showingOMP = false }.keyboardShortcut(.cancelAction).padding()
+            }.frame(width: 660, height: 530)
         }
     }
 
-    private func load() async {
-        do {
-            operations = try await target.call("operations.status")
-            events = try await target.call("notifications.list")["events"].array; failed = false
-        } catch { if !Task.isCancelled { failed = true } }
+    private var accountCard: some View {
+        SettingsCard("账号与限额概览", symbol: "person.text.rectangle", accessory: {
+            StatusPill(text: statusBadge.text, color: statusBadge.color, compact: true)
+        }) {
+            LabeledContent("当前用户", value: user.name)
+            LabeledContent("到期时间", value: user.expiresAt.map { timestampLabel(.number(Double($0))) } ?? "长期有效")
+            let concLimit = user.limits.maxConcurrentRequests.map(String.init) ?? "不限"
+            LabeledContent("在途并发", value: "\(user.activeRequests) / \(concLimit)")
+            LabeledContent("每分钟请求上限（RPM）", value: user.limits.rpm.map { "\($0) 次/分" } ?? "不限")
+            LabeledContent("配额重置时区", value: remoteTimezoneLabel(user.timezoneOffsetMinutes))
+            LabeledContent("下次日重置", value: timestampLabel(.number(Double(user.nextDayStart))))
+            LabeledContent("下次月重置", value: timestampLabel(.number(Double(user.nextMonthStart))))
+        }
     }
-    private func act(_ name: String, _ fields: [String: JSONValue]) {
-        guard !busy else { return }; busy = true
-        Task { defer { busy = false }; do {
-            _ = try await target.call(name, fields); await load(); await management.refresh()
-        } catch { failed = true } }
+
+    private var quotaCard: some View {
+        SettingsCard("用量与配额进度", symbol: "gauge.with.dots.needle.bottom.50percent") {
+            usdRow("今日费用", used: user.totals.dailyUSD, limit: user.limits.dailyUSD)
+            Divider()
+            usdRow("本月费用", used: user.totals.monthlyUSD, limit: user.limits.monthlyUSD)
+            Divider()
+            usdRow("累计费用", used: user.totals.totalUSD, limit: user.limits.totalUSD)
+            Divider()
+            tokenRow("今日 Token", used: user.totals.dailyTokens, limit: user.limits.dailyTokens)
+            Divider()
+            tokenRow("本月 Token", used: user.totals.monthlyTokens, limit: user.limits.monthlyTokens)
+            Divider()
+            LabeledContent("累计总 Token", value: usageCount(Double(user.totals.totalTokens)))
+        }
+    }
+
+    private var clientCard: some View {
+        SettingsCard("本机客户端接入", symbol: "puzzlepiece.extension") {
+            if let ompError = management.ompMessage {
+                HStack(alignment: .center, spacing: 10) {
+                    InfoNote(text: ompError, symbol: "exclamationmark.triangle", color: .orange)
+                    Button("重试 OMP 接入") { Task { await management.retryOMP() } }.disabled(management.busy)
+                }
+            }
+            SettingRow(title: "本机 OMP 扩展", subtitle: "扩展自动使用当前用户的远端设备密钥，无需手动复制。") {
+                Button("本机 OMP 接入…") { showingOMP = true }
+            }
+        }
+    }
+
+    private func usdRow(_ title: String, used: Double, limit: Double?) -> some View {
+        progressRow(title, valueText: "\(remoteMoney(used)) / \(limit.map(remoteMoney) ?? "不限")", ratio: limit.flatMap { $0 > 0 ? used / $0 : nil })
+    }
+
+    private func tokenRow(_ title: String, used: UInt64, limit: UInt64?) -> some View {
+        let usedText = usageCount(Double(used))
+        let limitText = limit.map { usageCount(Double($0)) } ?? "不限"
+        return progressRow(title, valueText: "\(usedText) / \(limitText)", ratio: limit.flatMap { $0 > 0 ? Double(used) / Double($0) : nil })
+    }
+
+    private func progressRow(_ title: String, valueText: String, ratio: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(valueText).monospacedDigit().foregroundStyle(.secondary)
+            }
+            if let ratio {
+                let clamped = min(max(ratio, 0), 1)
+                let color: Color = ratio >= 1 ? .red : ratio >= 0.8 ? .orange : .accentColor
+                ProgressView(value: clamped).tint(color)
+            }
+        }
     }
 }

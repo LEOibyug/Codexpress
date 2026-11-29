@@ -25,7 +25,19 @@ struct SettingsView: View {
     @State private var choosingGateway = false
     @State private var page: SettingsPage? = .overview
     @State private var connectionSection: ConnectionSection = .codex
-    private var sourcesOnly: Bool { management.remoteSelected && !management.capabilities.contains("config.edit") }
+    private var remotePages: [SettingsPage] { [.overview, .connections, .usage] }
+    private func remotePage(for candidate: SettingsPage?) -> SettingsPage {
+        let selected = candidate ?? .overview
+        return remotePages.contains(selected) ? selected : .overview
+    }
+    private func remoteTitle(for item: SettingsPage) -> String {
+        switch item {
+        case .overview: "概览"
+        case .connections: "我的设备"
+        case .usage: "我的用量"
+        default: item.rawValue
+        }
+    }
 
     var body: some View {
         NavigationSplitView {
@@ -34,12 +46,16 @@ struct SettingsView: View {
                     Label(management.remoteSelected ? "远端网关" : "本地网关", systemImage: "arrow.left.arrow.right")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }.controlSize(.large).padding(.horizontal, 12).padding(.top, 12)
-                    .help("切换正在管理的网关")
+                    .help("切换正在使用的网关")
                 List(selection: $page) {
-                    Section("工作台") {
-                        ForEach(sourcesOnly ? [SettingsPage.sources] : [.overview, .sources, .models, .usage]) { navigationItem($0) }
-                    }
-                    if !sourcesOnly {
+                    if management.remoteSelected {
+                        Section("我的账号") {
+                            ForEach(remotePages) { navigationItem($0, title: remoteTitle(for: $0)) }
+                        }
+                    } else {
+                        Section("工作台") {
+                            ForEach([SettingsPage.overview, .sources, .models, .usage]) { navigationItem($0) }
+                        }
                         Section("配置") {
                             navigationItem(.connections)
                             navigationItem(.general)
@@ -50,7 +66,10 @@ struct SettingsView: View {
 
                 if management.remoteSelected {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(management.busy ? "正在连接…" : management.snapshot != nil ? "已连接远端" : "远端未连接")
+                        Text(management.busy ? "正在连接…" : management.legacyTokenMigrationRequired ? "需更新用户密钥" : management.userSnapshot != nil ? "已连接远端" : "远端未连接")
+                        if let name = management.userSnapshot?.user.name {
+                            Text(name).font(AppTypography.small.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                        }
                         Text(management.endpoint).font(AppTypography.small).foregroundStyle(.secondary).lineLimit(2)
                     }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 } else { gatewayFooter }
@@ -60,7 +79,7 @@ struct SettingsView: View {
                 if !management.remoteSelected { notices }
                 Group {
                     if management.remoteSelected {
-                        RemoteSettingsWorkspace(page: sourcesOnly ? .sources : (page ?? .overview))
+                        RemoteSettingsWorkspace(page: remotePage(for: page))
                             .id(management.targetGeneration)
                     } else {
                         switch page ?? .overview {
@@ -81,14 +100,16 @@ struct SettingsView: View {
             .environment(\.windowIsActive, model.settingsWindowActive)
             .sheet(isPresented: $choosingGateway) { GatewayTargetSheet() }
             .onChange(of: management.remoteSelected) { _, remote in
-                page = remote ? .sources : .overview
+                page = .overview
             }
-            .onAppear { if management.remoteSelected { page = .sources } }
+            .onAppear { if management.remoteSelected { page = remotePage(for: page) } }
             .sheet(item: $model.creditResetRequest, onDismiss: { model.controlResetDismissed() }) { request in
                 ResetCreditsSheet(request: request).environmentObject(model)
             }
             .onReceive(NotificationCenter.default.publisher(for: .codexpressNavigate)) { notification in
-                if let destination = notification.object as? SettingsPage { page = sourcesOnly ? .sources : destination }
+                if let destination = notification.object as? SettingsPage {
+                    page = management.remoteSelected ? remotePage(for: destination) : destination
+                }
             }
     }
 
@@ -124,9 +145,9 @@ struct SettingsView: View {
             .padding(.horizontal, 12).padding(.vertical, 14)
     }
 
-    private func navigationItem(_ item: SettingsPage) -> some View {
+    private func navigationItem(_ item: SettingsPage, title: String? = nil) -> some View {
         Label {
-            Text(item.rawValue).font(.system(size: 13, weight: page == item ? .medium : .regular))
+            Text(title ?? item.rawValue).font(.system(size: 13, weight: page == item ? .medium : .regular))
         } icon: {
             Image(systemName: item.symbol).font(.system(size: 14)).frame(width: 20)
         }.padding(.vertical, 5).tag(item)

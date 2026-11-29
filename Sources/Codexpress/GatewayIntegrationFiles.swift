@@ -7,6 +7,7 @@ final class GatewayIntegrationFiles {
     private struct Target: Codable, Equatable {
         let endpoint: String
         let instanceID: String
+        var userID: String?
     }
     private struct Device: Codable {
         let target: Target
@@ -51,8 +52,8 @@ final class GatewayIntegrationFiles {
         try select(["mode": "local"], target: nil)
     }
 
-    func selectRemote(endpoint: String, instanceID: String) throws {
-        let next = Target(endpoint: endpoint, instanceID: instanceID)
+    func selectRemote(endpoint: String, instanceID: String, userID: String? = nil) throws {
+        let next = Target(endpoint: endpoint, instanceID: instanceID, userID: userID)
         guard next != target else { return }
         try select(fields(next), target: next)
     }
@@ -70,11 +71,15 @@ final class GatewayIntegrationFiles {
     }
 
     private func fields(_ target: Target) -> [String: Any] {
-        ["mode": "remote", "endpoint": target.endpoint, "instance_id": target.instanceID]
+        var doc: [String: Any] = ["mode": "remote", "endpoint": target.endpoint, "instance_id": target.instanceID]
+        if let userID = target.userID, !userID.isEmpty {
+            doc["user_id"] = userID
+        }
+        return doc
     }
 
     private func deviceFile(_ target: Target) -> RemoteManagementFile {
-        let identity = Data((target.endpoint + "\0" + target.instanceID).utf8)
+        let identity = Data((target.endpoint + "\0" + target.instanceID + "\0" + (target.userID ?? "")).utf8)
         let hash = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
         return file("omp-device-\(hash).json")
     }
@@ -92,8 +97,8 @@ final class GatewayIntegrationFiles {
     }
 
     /// The only non-idempotent request here is `issue`. Never retry it in this operation.
-    func prepareOMP(endpoint: String, instanceID: String, issue: () async throws -> (id: String, key: String)) async -> String? {
-        let requested = Target(endpoint: endpoint, instanceID: instanceID)
+    func prepareOMP(endpoint: String, instanceID: String, userID: String? = nil, issue: () async throws -> (id: String, key: String)) async -> String? {
+        let requested = Target(endpoint: endpoint, instanceID: instanceID, userID: userID)
         guard requested == target, issuing == nil else { return nil }
         let ticket = generation
         issuing = ticket
@@ -114,50 +119,51 @@ final class GatewayIntegrationFiles {
             return nil
         } catch {
             guard generation == ticket else { return nil }
-            return "OMP 设备凭证未就绪。若签发结果未知，请先核对远端设备再重试。"
+            return "OMP 设备凭证未就绪。若签发结果未知，请先核对我的设备后再试。"
         }
     }
 
-    func publish(pool: RemotePoolSnapshot, runtime: Data?, fetchedAt: Date) throws {
-        guard let target, target.instanceID == pool.instanceID else { return }
-        var snapshot: [String: Any] = ["running": true, "mode": pool.mode]
-        snapshot["fixed_source_id"] = pool.fixedSourceID
-        var byID: [String: [String: Any]] = [:]
-        if let runtime, let value = try JSONSerialization.jsonObject(with: runtime) as? [String: Any] {
-            snapshot["inflight"] = value["inflight"] as? Int
-            for row in value["sources"] as? [[String: Any]] ?? [] {
-                if let id = row["id"] as? String { byID[id] = row }
-            }
-        }
-        // Use the editable pool as the authority for membership. Never forward arbitrary JSON from a remote server.
-        snapshot["sources"] = pool.sources.map { source -> [String: Any] in
-            var row: [String: Any] = ["id": source.id, "name": source.name, "kind": source.kind,
-                                      "enabled": source.enabled, "priority": source.priority]
-            guard let state = byID[source.id] else { return row }
-            for key in ["health", "active_requests", "show_in_cmux", "cooldown_until", "capacity_available", "max_active_conversations", "capacity_active_conversations"] {
-                if let v = state[key], v is NSNumber || (key == "health" && v is String) { row[key] = v }
-            }
-            for (key, allowed) in Self.metricFields {
-                if let metric = state[key] as? [String: Any] {
-                    var filtered = metric.filter { allowed.contains($0.key) && ($0.value is NSNumber || $0.value is String) }
-                    if key == "quota", let windows = metric["windows"] as? [[String: Any]] {
-                        filtered["windows"] = windows.map { $0.filter { ["name", "used_percent", "reset_at", "window_seconds", "ref_cost"].contains($0.key) && ($0.value is NSNumber || $0.value is String) } }
-                    }
-                    row[key] = filtered
-                }
-            }
-            return row
-        }
+    func publish(user snapshot: RemoteUserSnapshot, fetchedAt: Date) throws {
+        guard let target, target.instanceID == snapshot.instanceID,
+              target.userID == nil || target.userID == snapshot.user.id else { return }
+        let user = snapshot.user
+        var limits: [String: Any] = [:]
+        if let v = user.limits.maxConcurrentRequests { limits["max_concurrent_requests"] = v }
+        if let v = user.limits.rpm { limits["rpm"] = v }
+        if let v = user.limits.dailyUSD { limits["daily_usd"] = v }
+        if let v = user.limits.monthlyUSD { limits["monthly_usd"] = v }
+        if let v = user.limits.totalUSD { limits["total_usd"] = v }
+        if let v = user.limits.dailyTokens { limits["daily_tokens"] = v }
+        if let v = user.limits.monthlyTokens { limits["monthly_tokens"] = v }
+
+        var userInfo: [String: Any] = [
+            "id": user.id,
+            "name": user.name,
+            "enabled": user.enabled,
+            "expired": user.expired,
+            "active_requests": user.activeRequests,
+            "timezone_offset_minutes": user.timezoneOffsetMinutes,
+            "quota_exceeded": user.quotaExceeded,
+            "day_start": user.dayStart,
+            "next_day_start": user.nextDayStart,
+            "month_start": user.monthStart,
+            "next_month_start": user.nextMonthStart,
+            "limits": limits,
+            "totals": [
+                "daily_usd": user.totals.dailyUSD,
+                "monthly_usd": user.totals.monthlyUSD,
+                "total_usd": user.totals.totalUSD,
+                "daily_tokens": user.totals.dailyTokens,
+                "monthly_tokens": user.totals.monthlyTokens,
+                "total_tokens": user.totals.totalTokens,
+            ],
+        ]
+        if let expiresAt = user.expiresAt { userInfo["expires_at"] = expiresAt }
+
         var envelope = fields(target)
-        envelope["snapshot"] = snapshot
+        envelope["scope"] = "user"
+        envelope["user"] = userInfo
         envelope["fetched_at"] = fetchedAt.timeIntervalSince1970
         try write(envelope, to: Self.cmuxFile)
     }
-
-    private static let metricFields: [String: Set<String>] = [
-        "quota": ["fetched_at", "stale", "failure_count", "next_retry_at"],
-        "credits": ["available_count", "stale", "fetched_at", "failure_count", "next_retry_at"],
-        "balance": ["status", "amount", "currency", "scope", "stale", "checked_at", "updated_at", "failure_count", "next_retry_at", "estimated", "unknown_spend_requests"],
-        "admission": ["remaining_percent", "accepting_new_conversations", "active_conversations", "account_active_conversations", "capacity_available", "max_active_conversations", "capacity_active_conversations"]
-    ]
 }

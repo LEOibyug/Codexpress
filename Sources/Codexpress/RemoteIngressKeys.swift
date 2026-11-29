@@ -10,7 +10,7 @@ enum RemoteIngressPurpose: String, CaseIterable, Codable {
 
     func baseURL(endpoint: String) -> String {
         let path: String = switch self { case .codex: "/v1"; case .chat: "/chat/v1"; case .images: "/images/v1"; case .omp: "/omp/v1" }
-        return endpoint + path // The management profile has a canonical HTTPS root with no trailing slash.
+        return endpoint + path // The profile stores a canonical HTTPS root with no trailing slash.
     }
 }
 
@@ -34,7 +34,7 @@ struct RemoteIngressCredential: Codable, Equatable {
     }
 }
 
-/// One manually managed device credential per gateway, regardless of inference path.
+/// One manually managed device credential per gateway and user, regardless of inference path.
 @MainActor struct RemoteIngressKeys {
     struct Record: Codable, Equatable {
         let name: String
@@ -43,26 +43,28 @@ struct RemoteIngressCredential: Codable, Equatable {
     private struct Contents: Codable {
         let endpoint: String
         let instance: String
+        let userID: String?
         var device: Record?
     }
 
     private let file: RemoteManagementFile
     private let endpoint: String
     private let instance: String
+    private let userID: String
 
-    init(directory: URL, endpoint: String, instance: String) {
-        self.endpoint = endpoint; self.instance = instance
-        let hash = SHA256.hash(data: Data((endpoint + "\0" + instance).utf8)).map { String(format: "%02x", $0) }.joined()
+    init(directory: URL, endpoint: String, instance: String, userID: String = "") {
+        self.endpoint = endpoint; self.instance = instance; self.userID = userID
+        let hash = SHA256.hash(data: Data((endpoint + "\0" + instance + "\0" + userID).utf8)).map { String(format: "%02x", $0) }.joined()
         file = RemoteManagementFile(directory: directory, name: "remote-client-device-\(hash).json")
     }
 
     private func read() throws -> Contents {
         do {
             let contents = try JSONDecoder().decode(Contents.self, from: file.read())
-            guard contents.endpoint == endpoint, contents.instance == instance else { throw RemoteConsoleError.invalid }
+            guard contents.endpoint == endpoint, contents.instance == instance, (contents.userID ?? "") == userID else { throw RemoteConsoleError.invalid }
             return contents
         } catch let e as CocoaError where e.code == .fileReadNoSuchFile {
-            return Contents(endpoint: endpoint, instance: instance, device: nil)
+            return Contents(endpoint: endpoint, instance: instance, userID: userID.isEmpty ? nil : userID, device: nil)
         }
     }
 

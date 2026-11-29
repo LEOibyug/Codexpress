@@ -129,6 +129,7 @@ struct UsageFilters: View {
     @Binding var selection: UsageSelection
     let options: JSONValue
     var sourceTitle = "全部来源"
+    var showSourceFilter = true
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .bottom, spacing: 14) {
@@ -140,14 +141,16 @@ struct UsageFilters: View {
                         Text("近 7 天").tag(UsagePeriod.days(7)); Text("近 30 天").tag(UsagePeriod.days(30)); Text("近 90 天").tag(UsagePeriod.days(90)); Text("近 365 天").tag(UsagePeriod.days(365)); Text("自定义").tag(UsagePeriod.custom)
                     }.labelsHidden().frame(maxWidth: .infinity)
                 }.frame(width: 138)
-                VStack(alignment: .leading, spacing: 6) {
-                    filterLabel("来源")
-                    Picker("来源", selection: $selection.sourceID) {
-                        Text(sourceTitle).tag("")
-                        if !selection.sourceID.isEmpty && !options["sources"].array.contains(where: { $0["id"].string == selection.sourceID }) { Text("已选来源").tag(selection.sourceID) }
-                        ForEach(Array(options["sources"].array.enumerated()), id: \.offset) { _, item in Text(item["name"].string ?? "已移除来源").tag(item["id"].string ?? "") }
-                    }.labelsHidden().frame(maxWidth: .infinity)
-                }.frame(maxWidth: .infinity, alignment: .leading)
+                if showSourceFilter {
+                    VStack(alignment: .leading, spacing: 6) {
+                        filterLabel("来源")
+                        Picker("来源", selection: $selection.sourceID) {
+                            Text(sourceTitle).tag("")
+                            if !selection.sourceID.isEmpty && !options["sources"].array.contains(where: { $0["id"].string == selection.sourceID }) { Text("已选来源").tag(selection.sourceID) }
+                            ForEach(Array(options["sources"].array.enumerated()), id: \.offset) { _, item in Text(item["name"].string ?? "已移除来源").tag(item["id"].string ?? "") }
+                        }.labelsHidden().frame(maxWidth: .infinity)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
                 VStack(alignment: .leading, spacing: 6) {
                     filterLabel("模型")
                     Picker("模型", selection: $selection.modelID) {
@@ -163,7 +166,7 @@ struct UsageFilters: View {
                     selection = cleared
                 } label: {
                     Text("清除")
-                }.accessibilityLabel("清除来源与模型筛选").help("清除来源与模型筛选")
+                }.accessibilityLabel(showSourceFilter ? "清除来源与模型筛选" : "清除模型筛选").help(showSourceFilter ? "清除来源与模型筛选" : "清除模型筛选")
                     .disabled(selection.sourceID.isEmpty && selection.modelID.isEmpty)
             }.controlSize(.regular).font(.system(size: 13))
             if selection.period == .custom {

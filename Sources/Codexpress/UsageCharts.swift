@@ -73,18 +73,28 @@ struct UsageTrendChart: View {
 
 struct UsageDistributionChart: View {
     let groups: [JSONValue]
-    @State private var groupBy = "source_id"
+    let allowSourceGrouping: Bool
+    @State private var groupBy: String
     @State private var hoveredSource: String?
     private let colors: [Color] = [.accentColor, .teal, .indigo, .orange]
     private var totals: UsageTotals { UsageTotals(rows: groups) }
     private var slices: [UsageSourceSlice] { usageDistributionSlices(groups, groupBy: groupBy) }
+
+    init(groups: [JSONValue], allowSourceGrouping: Bool = true) {
+        self.groups = groups
+        self.allowSourceGrouping = allowSourceGrouping
+        self._groupBy = State(initialValue: allowSourceGrouping ? "source_id" : "model")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
                 Text(groupBy == "model" ? "Token 占比" : "费用占比").font(.system(size: 14, weight: .semibold))
                 Spacer(minLength: 5)
-                Picker("分组方式", selection: $groupBy) { Text("供应商").tag("source_id"); Text("模型").tag("model") }
-                    .labelsHidden().pickerStyle(.segmented).frame(width: 132).controlSize(.regular)
+                if allowSourceGrouping {
+                    Picker("分组方式", selection: $groupBy) { Text("供应商").tag("source_id"); Text("模型").tag("model") }
+                        .labelsHidden().pickerStyle(.segmented).frame(width: 132).controlSize(.regular)
+                }
             }
             HStack(alignment: .center, spacing: 16) {
                 UsageCompactRing(slices: slices, colors: colors, total: groupBy == "model" ? usageCount(totals.total, estimated: totals.estimated) : usageMoney(totals.cost, estimated: totals.costEstimated), caption: groupBy == "model" ? "总 Token" : "费用", hoveredSource: $hoveredSource)

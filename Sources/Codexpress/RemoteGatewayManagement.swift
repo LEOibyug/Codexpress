@@ -3,68 +3,100 @@ import CryptoKit
 import Foundation
 import Darwin
 
-struct RemotePoolSource: Identifiable, Codable, Equatable {
-    var id: String
-    var name: String
-    var kind: String
-    var enabled: Bool
-    var priority: Int
+struct RemoteUserLimits: Codable, Equatable {
+    let maxConcurrentRequests: Int?
+    let rpm: Int?
+    let dailyUSD: Double?
+    let monthlyUSD: Double?
+    let totalUSD: Double?
+    let dailyTokens: UInt64?
+    let monthlyTokens: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case maxConcurrentRequests = "max_concurrent_requests"
+        case rpm
+        case dailyUSD = "daily_usd"
+        case monthlyUSD = "monthly_usd"
+        case totalUSD = "total_usd"
+        case dailyTokens = "daily_tokens"
+        case monthlyTokens = "monthly_tokens"
+    }
 }
 
-struct RemotePoolSnapshot: Codable, Equatable {
-    var instanceID: String
-    var revision: String
-    var mode: String
-    var fixedSourceID: String?
-    var sources: [RemotePoolSource]
-    // 不上网、不落盘：即使两个地址报告相同实例和修订，也不能互用草稿。
+struct RemoteUserTotals: Codable, Equatable {
+    let dailyUSD: Double
+    let monthlyUSD: Double
+    let totalUSD: Double
+    let dailyTokens: UInt64
+    let monthlyTokens: UInt64
+    let totalTokens: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case dailyUSD = "daily_usd"
+        case monthlyUSD = "monthly_usd"
+        case totalUSD = "total_usd"
+        case dailyTokens = "daily_tokens"
+        case monthlyTokens = "monthly_tokens"
+        case totalTokens = "total_tokens"
+    }
+}
+
+struct RemoteUserProfile: Codable, Equatable {
+    let id: String
+    let name: String
+    let enabled: Bool
+    let expiresAt: UInt64?
+    let expired: Bool
+    let limits: RemoteUserLimits
+    let activeRequests: Int
+    let totals: RemoteUserTotals
+    let dayStart: UInt64
+    let nextDayStart: UInt64
+    let monthStart: UInt64
+    let nextMonthStart: UInt64
+    let timezoneOffsetMinutes: Int
+    let quotaExceeded: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, enabled
+        case expiresAt = "expires_at"
+        case expired, limits
+        case activeRequests = "active_requests"
+        case totals
+        case dayStart = "day_start"
+        case nextDayStart = "next_day_start"
+        case monthStart = "month_start"
+        case nextMonthStart = "next_month_start"
+        case timezoneOffsetMinutes = "timezone_offset_minutes"
+        case quotaExceeded = "quota_exceeded"
+    }
+}
+
+struct RemoteUserSnapshot: Codable, Equatable {
+    let instanceID: String
+    let version: String
+    let user: RemoteUserProfile
+    // 不上网、不落盘：即使两个地址报告相同实例和用户，也不能互用旧会话状态。
     var loadID: UUID? = nil
 
     enum CodingKeys: String, CodingKey {
-        case instanceID = "instance_id", revision, mode, fixedSourceID = "fixed_source_id", sources
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var fields = encoder.container(keyedBy: CodingKeys.self)
-        try fields.encode(instanceID, forKey: .instanceID)
-        try fields.encode(revision, forKey: .revision)
-        try fields.encode(mode, forKey: .mode)
-        try fields.encode(fixedSourceID, forKey: .fixedSourceID)
-        try fields.encode(sources, forKey: .sources)
+        case instanceID = "instance_id", version, user
     }
 }
 
-struct RemotePoolAddition: Encodable {
-    var id: String
-    var name: String
-    var baseURL: String
-    var apiKey: String
-    var models: [String]
-
-    enum CodingKeys: String, CodingKey { case id, name, baseURL = "base_url", apiKey = "api_key", models }
-}
-
-private struct RemotePoolUpdate: Encodable {
-    let draft: RemotePoolSnapshot
-    let additions: [RemotePoolAddition]
-    private enum CodingKeys: String, CodingKey { case additions }
-
-    func encode(to encoder: Encoder) throws {
-        try draft.encode(to: encoder)
-        if !additions.isEmpty {
-            var fields = encoder.container(keyedBy: CodingKeys.self)
-            try fields.encode(additions, forKey: .additions)
-        }
-    }
-}
-
-private struct RemoteStatus: Decodable {
+private struct RemoteUserStatus: Decodable {
     let instanceID: String
     let protocolVersion: Int
+    let scope: String?
     let version: String
     let capabilities: [String]?
-    let runtime: [String: JSONValue]?
-    enum CodingKeys: String, CodingKey { case instanceID = "instance_id", protocolVersion = "protocol", version, capabilities, runtime }
+    let user: RemoteUserProfile
+
+    enum CodingKeys: String, CodingKey {
+        case instanceID = "instance_id"
+        case protocolVersion = "protocol"
+        case scope, version, capabilities, user
+    }
 }
 
 private struct RemoteManagementError: LocalizedError {
@@ -80,7 +112,7 @@ private struct RemoteManagementError: LocalizedError {
 struct RemoteManagementFile {
     let directory: URL
     var name = "remote-management.json"
-    private var unsafe: RemoteManagementError { RemoteManagementError("无法安全读写远端管理配置。请检查目录权限和文件类型。") }
+    private var unsafe: RemoteManagementError { RemoteManagementError("无法安全读写远端连接配置。请检查目录权限和文件类型。") }
 
     // 按目录描述符创建缺少的层级；不通过任何路径分量上的符号链接创建配置。
     private func openDirectory(_ url: URL, create: Bool) throws -> Int32 {
@@ -166,7 +198,8 @@ final class RemoteGatewayManagement: ObservableObject {
     @Published private(set) var remoteSelected = false
     @Published private(set) var endpoint = ""
     @Published private(set) var version: String?
-    @Published private(set) var snapshot: RemotePoolSnapshot?
+    @Published private(set) var userSnapshot: RemoteUserSnapshot?
+    @Published private(set) var legacyTokenMigrationRequired = false
     @Published private(set) var capabilities = Set<String>()
     var targetGeneration: UUID { targetID }
     private enum Activity { case idle, refreshing, exclusive }
@@ -175,12 +208,14 @@ final class RemoteGatewayManagement: ObservableObject {
     var targetSwitchBlocked: Bool { activity == .exclusive }
     @Published private(set) var message: String?
     @Published private(set) var fetchedAt: Date?
-    @Published private(set) var runtimeData: Data?
     @Published private(set) var ompMessage: String?
+
+    private static let legacyTokenPrompt = "已保存的旧版管理令牌不再适用于远端模式。请切换为管理员分配的用户密钥（cxu-）重新连接。"
 
     private struct Profile: Codable {
         let endpoint: String
         let instanceID: String
+        let userID: String?
         let token: String
         let binding: String
     }
@@ -216,34 +251,51 @@ final class RemoteGatewayManagement: ObservableObject {
         do {
             let selection = try JSONDecoder().decode(Selection.self, from: file.read())
             if let saved = selection.profile {
-                guard try Self.root(saved.endpoint).absoluteString == saved.endpoint, !saved.instanceID.isEmpty,
-                      saved.binding == binding(endpoint: saved.endpoint, instance: saved.instanceID) else {
+                let validBinding = saved.binding == binding(endpoint: saved.endpoint, instance: saved.instanceID, userID: saved.userID)
+                    || (saved.userID == nil && saved.binding == legacyBinding(endpoint: saved.endpoint, instance: saved.instanceID))
+                guard try Self.root(saved.endpoint).absoluteString == saved.endpoint, !saved.instanceID.isEmpty, validBinding else {
                     throw RemoteManagementError("远端配置无效。")
                 }
                 profile = saved
                 endpoint = saved.endpoint
-            } else if selection.remoteSelected { throw RemoteManagementError("缺少远端配置。") }
+                ompIssuanceAttempts = selection.ompIssuanceAttempts ?? []
+                if !saved.token.hasPrefix("cxu-") {
+                    remoteSelected = selection.remoteSelected
+                    legacyTokenMigrationRequired = true
+                    message = Self.legacyTokenPrompt
+                    if remoteSelected {
+                        do { try integrations.invalidate() }
+                        catch { message = "已保存的旧版管理令牌不再适用，且共享文件无法停用。请检查状态目录权限并更换用户密钥。" }
+                    }
+                    return
+                }
+            } else if selection.remoteSelected {
+                throw RemoteManagementError("缺少远端配置。")
+            }
             remoteSelected = selection.remoteSelected
             ompIssuanceAttempts = selection.ompIssuanceAttempts ?? []
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            // 初次启动不创建管理令牌文件。
+            // 初次启动不创建连接配置。
         } catch {
             remoteSelected = true
-            message = "无法读取管理目标。请重新连接远端，或手动切换到本机。"
+            message = "无法读取远端连接配置。请重新输入用户密钥连接，或手动切换到本地。"
             do { try integrations.invalidate() }
-            catch { message = "管理目标和共享文件均不可用。请检查状态目录权限后重新选择网关。" }
+            catch { message = "远端配置和共享文件均不可用。请检查状态目录权限后重新选择网关。" }
             return
         }
         do {
-            if remoteSelected, let profile { try integrations.selectRemote(endpoint: profile.endpoint, instanceID: profile.instanceID) }
-            else { try integrations.selectLocal() }
+            if remoteSelected, let profile {
+                try integrations.selectRemote(endpoint: profile.endpoint, instanceID: profile.instanceID, userID: profile.userID)
+            } else {
+                try integrations.selectLocal()
+            }
         } catch { message = "无法初始化网关共享文件。请检查状态目录权限后重新选择网关。" }
     }
 
     func startMonitoring() {
         guard !monitoring else { return }
         monitoring = true
-        if remoteSelected {
+        if remoteSelected, !legacyTokenMigrationRequired {
             schedulePolling()
             Task { if monitoring { await refresh() } }
         }
@@ -251,7 +303,7 @@ final class RemoteGatewayManagement: ObservableObject {
 
     // Run-loop ticks do not wait for the preceding network request. A slow request is joined, not duplicated.
     private func schedulePolling() {
-        guard monitoring, pollTimer == nil, remoteSelected, profile != nil else { return }
+        guard monitoring, pollTimer == nil, remoteSelected, !legacyTokenMigrationRequired, profile != nil else { return }
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in if let self, self.monitoring { await self.refresh() } }
         }
@@ -276,10 +328,10 @@ final class RemoteGatewayManagement: ObservableObject {
                 try persist(remote: false, profile: profile)
             }
             remoteSelected = false
+            legacyTokenMigrationRequired = false
             pollTimer?.invalidate(); pollTimer = nil
             targetID = UUID()
-            snapshot = nil
-            runtimeData = nil
+            userSnapshot = nil
             fetchedAt = nil
             version = nil
             ompMessage = nil
@@ -287,10 +339,9 @@ final class RemoteGatewayManagement: ObservableObject {
             message = nil
             return true
         } catch {
-            snapshot = nil
+            userSnapshot = nil
             version = nil
-            runtimeData = nil
-            message = "管理目标或共享文件保存失败。请检查状态目录权限后重试。"
+            message = "连接配置或共享文件保存失败。请检查状态目录权限后重试。"
             return false
         }
     }
@@ -299,12 +350,18 @@ final class RemoteGatewayManagement: ObservableObject {
     func connect(url: String, token: String) async -> Bool {
         await perform(begin()) { id in
             let root = try Self.root(url)
-            let (status, pool) = try await self.load(root, token: token, expecting: nil, id: id)
+            try Self.validateUserToken(token)
+            let status = try await self.load(root, token: token, expectingInstance: nil, expectingUser: nil, id: id)
             try self.check(id)
-            let next = Profile(endpoint: root.absoluteString, instanceID: status.instanceID, token: token,
-                               binding: self.binding(endpoint: root.absoluteString, instance: status.instanceID))
+            let next = Profile(
+                endpoint: root.absoluteString,
+                instanceID: status.instanceID,
+                userID: status.user.id,
+                token: token,
+                binding: self.binding(endpoint: root.absoluteString, instance: status.instanceID, userID: status.user.id)
+            )
             try self.adopt(next)
-            try await self.accept(status, pool, id: id)
+            try await self.accept(status, id: id)
         }
     }
 
@@ -313,19 +370,31 @@ final class RemoteGatewayManagement: ObservableObject {
         if let refreshTask {
             let id = operationID
             await refreshTask.value
-            return operationID == id && snapshot != nil
+            return operationID == id && userSnapshot != nil
         }
         return await restore(begin())
     }
 
     private func restore(_ operation: UUID, retryOMP: Bool = false) async -> Bool {
         await perform(operation, checkingSelection: true) { id in
-            guard let profile = self.profile else { throw RemoteManagementError("请先输入远端地址和管理令牌。") }
+            guard let profile = self.profile else { throw RemoteManagementError("请先输入远端地址和用户密钥。") }
+            if !profile.token.hasPrefix("cxu-") {
+                self.legacyTokenMigrationRequired = true
+                if !self.remoteSelected { self.remoteSelected = true }
+                try? self.integrations.invalidate()
+                throw RemoteManagementError(Self.legacyTokenPrompt)
+            }
             let root = try Self.root(profile.endpoint)
-            let (status, pool) = try await self.load(root, token: profile.token, expecting: profile.instanceID, id: id)
+            let status = try await self.load(
+                root,
+                token: profile.token,
+                expectingInstance: profile.instanceID,
+                expectingUser: profile.userID,
+                id: id
+            )
             try self.check(id)
             if !self.remoteSelected { try self.adopt(profile) }
-            try await self.accept(status, pool, id: id, retryOMP: retryOMP)
+            try await self.accept(status, id: id, retryOMP: retryOMP)
         }
     }
 
@@ -335,8 +404,7 @@ final class RemoteGatewayManagement: ObservableObject {
         try persist(remote: true, profile: next)
         if changingTarget {
             targetID = UUID()
-            snapshot = nil
-            runtimeData = nil
+            userSnapshot = nil
             fetchedAt = nil
             version = nil
             ompMessage = nil
@@ -345,6 +413,7 @@ final class RemoteGatewayManagement: ObservableObject {
         profile = next
         endpoint = next.endpoint
         remoteSelected = true
+        legacyTokenMigrationRequired = false
         schedulePolling()
     }
 
@@ -371,28 +440,37 @@ final class RemoteGatewayManagement: ObservableObject {
         _ = await restore(begin(), retryOMP: true)
     }
 
-    private func accept(_ status: RemoteStatus, _ pool: RemotePoolSnapshot, id: UUID, retryOMP: Bool = false) async throws {
+    private func accept(_ status: RemoteUserStatus, id: UUID, retryOMP: Bool = false) async throws {
         try check(id)
-        guard let profile, remoteSelected, profile.instanceID == pool.instanceID else { throw CancellationError() }
-        var verified = pool
-        verified.loadID = targetID
-        snapshot = verified
+        guard let profile, remoteSelected, profile.instanceID == status.instanceID,
+              profile.userID == nil || profile.userID == status.user.id else { throw CancellationError() }
+        let verified = RemoteUserSnapshot(
+            instanceID: status.instanceID,
+            version: status.version,
+            user: status.user,
+            loadID: targetID
+        )
+        userSnapshot = verified
         capabilities = Set(status.capabilities ?? [])
         version = status.version
+        legacyTokenMigrationRequired = false
         let now = Date()
         fetchedAt = now
-        runtimeData = try status.runtime.map { try JSONEncoder().encode($0) }
-        do { try integrations.selectRemote(endpoint: profile.endpoint, instanceID: profile.instanceID) }
-        catch { message = "远端数据已更新，但无法保存共享目标。请检查状态目录权限并刷新。"; return }
-        do { try integrations.publish(pool: verified, runtime: runtimeData, fetchedAt: now) }
-        catch {
-            // The server already accepted a PUT; a cache error must not prompt a second write.
-            message = "远端数据已更新，但共享快照未更新。请检查状态目录权限并刷新。"
+        do {
+            try integrations.selectRemote(endpoint: profile.endpoint, instanceID: profile.instanceID, userID: status.user.id)
+        } catch {
+            message = "远端状态已更新，但无法保存共享目标。请检查状态目录权限并刷新。"
+            return
+        }
+        do {
+            try integrations.publish(user: verified, fetchedAt: now)
+        } catch {
+            message = "远端状态已更新，但共享快照未更新。请检查状态目录权限并刷新。"
         }
         guard prepareOMPOnLoad || retryOMP else { return }
         activity = .exclusive
         prepareOMPOnLoad = false
-        let failure = await integrations.prepareOMP(endpoint: profile.endpoint, instanceID: profile.instanceID) {
+        let failure = await integrations.prepareOMP(endpoint: profile.endpoint, instanceID: profile.instanceID, userID: status.user.id) {
             try self.check(id)
             // Record intent before the non-idempotent POST, even across target switches and restarts.
             if self.ompIssuanceAttempts.insert(profile.binding).inserted {
@@ -400,8 +478,14 @@ final class RemoteGatewayManagement: ObservableObject {
                 catch { self.ompIssuanceAttempts.remove(profile.binding); throw error }
             } else if !retryOMP { throw RemoteManagementError("需要手动确认后再签发。") }
             struct Device: Decodable { let id: String; let key: String }
-            let device: Device = try await self.request(try Self.root(profile.endpoint), path: "admin/v1/devices", token: profile.token,
-                                                        body: Data(#"{"name":"OMP on Mac"}"#.utf8), method: "POST", id: id)
+            let device: Device = try await self.request(
+                try Self.root(profile.endpoint),
+                path: "user/v1/devices",
+                token: profile.token,
+                body: Data(#"{"name":"OMP on Mac"}"#.utf8),
+                method: "POST",
+                id: id
+            )
             try self.check(id)
             guard device.key != profile.token else { throw RemoteManagementError("设备凭据无效。") }
             return (device.id, device.key)
@@ -410,65 +494,45 @@ final class RemoteGatewayManagement: ObservableObject {
         ompMessage = failure
     }
 
-    func ingressKeys(for target: RemotePoolSnapshot) throws -> RemoteIngressKeys {
+    func ingressKeys(for target: RemoteUserSnapshot) throws -> RemoteIngressKeys {
         guard remoteSelected, target.loadID == targetID, let profile,
-              target.instanceID == profile.instanceID, snapshot?.revision == target.revision else { throw CancellationError() }
-        return RemoteIngressKeys(directory: file.directory, endpoint: profile.endpoint, instance: profile.instanceID)
+              target.instanceID == profile.instanceID,
+              profile.userID == nil || profile.userID == target.user.id,
+              userSnapshot?.user.id == target.user.id else { throw CancellationError() }
+        return RemoteIngressKeys(directory: file.directory, endpoint: profile.endpoint, instance: profile.instanceID, userID: target.user.id)
     }
 
-    /// Read-only polling may run concurrently. Mutation admission is checked again on the server under its pool lock.
-    func operation(_ name: String, payload: JSONValue = .object([:]), on target: RemotePoolSnapshot) async throws -> JSONValue {
+    /// Calls a user-scoped `/user/v1/operations/{name}` endpoint without sending `revision`.
+    func operation(_ name: String, payload: JSONValue = .object([:]), on target: RemoteUserSnapshot) async throws -> JSONValue {
         func matchesTarget() -> Bool {
-            remoteSelected && target.loadID == targetID && snapshot?.revision == target.revision && profile?.instanceID == target.instanceID
+            remoteSelected && target.loadID == targetID && profile?.instanceID == target.instanceID
+                && (profile?.userID == nil || profile?.userID == target.user.id)
+                && userSnapshot?.instanceID == target.instanceID
+                && userSnapshot?.user.id == target.user.id
         }
-        guard matchesTarget(), let profile else { throw RemoteManagementError("网关或来源池已改变，请刷新后重新操作。") }
+        guard matchesTarget(), let profile else { throw RemoteManagementError("远端连接状态已变更，请刷新后重新操作。") }
         guard capabilities.contains(name), !name.isEmpty, name.count <= 64,
               name.utf8.allSatisfy({ (97...122).contains($0) || $0 == 46 || $0 == 95 }) else {
             throw RemoteManagementError("当前网关不支持此操作。")
         }
-        let body = try JSONEncoder().encode(JSONValue.object(["instance_id": .string(target.instanceID), "revision": .string(target.revision), "payload": payload]))
+        let body = try JSONEncoder().encode(JSONValue.object([
+            "instance_id": .string(target.instanceID),
+            "payload": payload,
+        ]))
         try Task.checkCancellation()
         let result: JSONValue
         do {
-            result = try await exchange(try Self.root(profile.endpoint), path: "admin/v1/operations/\(name)", token: profile.token, body: body, method: "POST")
+            result = try await exchange(try Self.root(profile.endpoint), path: "user/v1/operations/\(name)", token: profile.token, body: body, method: "POST")
         } catch {
             guard matchesTarget() else { throw CancellationError() }
             if let failure = error as? RemoteManagementError { throw failure }
             throw RemoteManagementError("未收到网关确认。请先刷新核对结果，不要直接重复提交。")
         }
-        guard remoteSelected, targetID == target.loadID, self.profile?.instanceID == target.instanceID else { throw CancellationError() }
-        if name == "config.save" {
-            // A GET issued before this write may still be in flight. Never join that stale GET after saving.
-            if activity == .refreshing { supersede(); activity = .idle }
-        } else if snapshot?.revision != target.revision { throw CancellationError() }
+        guard remoteSelected, targetID == target.loadID, self.profile?.instanceID == target.instanceID,
+              self.profile?.userID == nil || self.profile?.userID == target.user.id else { throw CancellationError() }
         if name == "device.issue", result["key"].string == profile.token { throw RemoteManagementError("设备密钥无效。") }
         try Task.checkCancellation()
         return result
-    }
-
-    @discardableResult
-    func save(_ draft: RemotePoolSnapshot, additions: [RemotePoolAddition]) async -> Bool {
-        guard !busy else { return false }
-        guard remoteSelected, let profile, let current = snapshot, draft.loadID == current.loadID,
-              draft.instanceID == profile.instanceID, draft.revision == current.revision else {
-            message = "草稿不属于当前远端快照。请刷新后重新编辑。"
-            return false
-        }
-        let kinds = Dictionary(uniqueKeysWithValues: current.sources.map { ($0.id, $0.kind) })
-        guard draft.sources.count == current.sources.count, Set(draft.sources.map(\.id)).count == kinds.count,
-              draft.sources.allSatisfy({ kinds[$0.id] == $0.kind }) else {
-            message = "必须保留所有现有来源及其类型。"
-            return false
-        }
-        return await perform(begin(), checkingSelection: true) { id in
-            let root = try Self.root(profile.endpoint)
-            let status = try await self.status(root, token: profile.token, expecting: profile.instanceID, id: id)
-            var ordered = draft
-            for i in ordered.sources.indices { ordered.sources[i].priority = i }
-            let body = try JSONEncoder().encode(RemotePoolUpdate(draft: ordered, additions: additions))
-            let updated = try await self.pool(root, token: profile.token, instanceID: profile.instanceID, body: body, id: id)
-            try await self.accept(status, updated, id: id)
-        }
     }
 
     private func supersede() {
@@ -492,11 +556,10 @@ final class RemoteGatewayManagement: ObservableObject {
             return operationID == id
         } catch {
             guard operationID == id else { return false }
-            snapshot = nil
-            runtimeData = nil
+            userSnapshot = nil
             version = nil
             let failure = error as? RemoteManagementError
-            message = failure?.message ?? "远端管理操作未完成。请检查连接并刷新。"
+            message = failure?.message ?? "远端操作未完成。请检查连接并刷新。"
             if checkingSelection, remoteSelected, failure?.invalidatesIdentity == true {
                 targetID = UUID()
                 do { try invalidateSharedTarget() }
@@ -510,15 +573,32 @@ final class RemoteGatewayManagement: ObservableObject {
         guard id == operationID, !Task.isCancelled else { throw CancellationError() }
     }
 
-    // 防止只改地址、实例或搬动配置目录后把原令牌交给另一个目标；文件本身依靠所有者权限保护。
-    private func binding(endpoint: String, instance: String) -> String {
+    private func legacyBinding(endpoint: String, instance: String) -> String {
         let identity = [file.directory.path, endpoint, instance].joined(separator: "\0")
+        return Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
+    }
+
+    // 防止只改地址、实例、用户或搬动配置目录后把原密钥交给另一个目标；文件本身依靠所有者权限保护。
+    private func binding(endpoint: String, instance: String, userID: String?) -> String {
+        let identity = [file.directory.path, endpoint, instance, userID ?? ""].joined(separator: "\0")
         return Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
     }
 
     private func persist(remote: Bool, profile: Profile?) throws {
         let data = try JSONEncoder().encode(Selection(remoteSelected: remote, profile: profile, ompIssuanceAttempts: ompIssuanceAttempts))
         try file.replace(with: data)
+    }
+
+    private static func validateUserToken(_ token: String) throws {
+        guard !token.isEmpty, token.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw RemoteManagementError("请输入有效的用户密钥（cxu-）。")
+        }
+        if token.hasPrefix("cxr-") {
+            throw RemoteManagementError("这是设备推理密钥（cxr-），请输入管理员分配的用户密钥（cxu-）。")
+        }
+        if !token.hasPrefix("cxu-") {
+            throw RemoteManagementError("请使用管理员分配的用户密钥（cxu-）。远端后台管理已迁移至独立 Web 管理台。")
+        }
     }
 
     private static func root(_ text: String) throws -> URL {
@@ -542,40 +622,25 @@ final class RemoteGatewayManagement: ObservableObject {
         return root
     }
 
-    private func load(_ root: URL, token: String, expecting: String?, id: UUID) async throws -> (RemoteStatus, RemotePoolSnapshot) {
-        let status = try await status(root, token: token, expecting: expecting, id: id)
-        let pool = try await pool(root, token: token, instanceID: status.instanceID, body: nil, id: id)
-        return (status, pool)
-    }
-
-    private func status(_ root: URL, token: String, expecting: String?, id: UUID) async throws -> RemoteStatus {
-        let status: RemoteStatus = try await request(root, path: "admin/v1/status", token: token, body: nil, id: id)
+    private func load(_ root: URL, token: String, expectingInstance: String?, expectingUser: String?, id: UUID) async throws -> RemoteUserStatus {
+        let status: RemoteUserStatus = try await request(root, path: "user/v1/status", token: token, body: nil, id: id)
         try check(id)
-        if expecting == nil, remoteSelected, let profile, profile.endpoint == root.absoluteString,
-           profile.instanceID != status.instanceID {
-            // The old instance is gone even if admission of its replacement fails at the pool request.
+        if expectingInstance == nil, remoteSelected, let profile, profile.endpoint == root.absoluteString,
+           profile.instanceID != status.instanceID || (profile.userID != nil && profile.userID != status.user.id) {
             targetID = UUID()
-            snapshot = nil
+            userSnapshot = nil
             version = nil
-            runtimeData = nil
             try invalidateSharedTarget()
         }
-        guard status.protocolVersion == 1, status.capabilities?.contains("pool.edit") == true else {
-            throw RemoteManagementError("此网关不支持协议 1 的来源池编辑。", invalidatesIdentity: true)
+        guard status.protocolVersion == 1, status.scope == "user" else {
+            throw RemoteManagementError("此网关不支持协议 1 的用户态接入。", invalidatesIdentity: true)
         }
-        guard !status.version.isEmpty, !status.instanceID.isEmpty, expecting == nil || expecting == status.instanceID else {
-            throw RemoteManagementError("远端实例与已保存的目标不符。请核实地址并重新连接。", invalidatesIdentity: true)
+        guard !status.version.isEmpty, !status.instanceID.isEmpty, !status.user.id.isEmpty,
+              expectingInstance == nil || expectingInstance == status.instanceID,
+              expectingUser == nil || expectingUser == status.user.id else {
+            throw RemoteManagementError("远端实例或用户身份与已保存配置不符。请核实后重新连接。", invalidatesIdentity: true)
         }
         return status
-    }
-
-    private func pool(_ root: URL, token: String, instanceID: String, body: Data?, id: UUID) async throws -> RemotePoolSnapshot {
-        let pool: RemotePoolSnapshot = try await request(root, path: "admin/v1/pool", token: token, body: body, method: body == nil ? "GET" : "PUT", id: id)
-        guard pool.instanceID == instanceID, !pool.revision.isEmpty, ["auto", "fixed"].contains(pool.mode),
-              Set(pool.sources.map(\.id)).count == pool.sources.count else {
-            throw RemoteManagementError("来源池快照无效或不属于已验证的远端实例。", invalidatesIdentity: true)
-        }
-        return pool
     }
 
     private func request<T: Decodable>(_ root: URL, path: String, token: String, body: Data?, method: String = "GET", id: UUID) async throws -> T {
@@ -586,9 +651,7 @@ final class RemoteGatewayManagement: ObservableObject {
     }
 
     private func exchange<T: Decodable>(_ root: URL, path: String, token: String, body: Data?, method: String) async throws -> T {
-        guard !token.isEmpty, token.utf8.allSatisfy({ (33...126).contains($0) }) else {
-            throw RemoteManagementError("请输入有效的管理令牌。")
-        }
+        try Self.validateUserToken(token)
         var request = URLRequest(url: root.appendingPathComponent(path), cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = method
         request.httpShouldHandleCookies = false
@@ -603,15 +666,16 @@ final class RemoteGatewayManagement: ObservableObject {
         switch http.statusCode {
         case 200: break
         case 300..<400: throw RemoteManagementError("远端返回重定向，已拒绝跟随。请使用最终 HTTPS 根地址。", invalidatesIdentity: true)
-        case 401, 403: throw RemoteManagementError("远端拒绝管理令牌。请核实管理权限后重新连接。", invalidatesIdentity: true)
-        case 409: throw RemoteManagementError("远端来源池已变更。请刷新后重新编辑，未覆盖服务器配置。")
-        case 404: throw RemoteManagementError("当前网关没有这个项目或功能。")
+        case 401: throw RemoteManagementError("远端拒绝当前用户密钥。请核实用户密钥后重新连接。", invalidatesIdentity: true)
+        case 403: throw RemoteManagementError("当前用户账号已停用或已过期，暂无法执行此操作。")
+        case 409: throw RemoteManagementError("操作条件已变更或设备数已达上限，请刷新后重试。")
+        case 404: throw RemoteManagementError("目标不存在，或当前网关不支持此功能。")
         case 413: throw RemoteManagementError("提交的数据超过网关限制。")
-        case 429: throw RemoteManagementError("网关繁忙，请稍后手动刷新。")
-        case 400, 422: throw RemoteManagementError("网关拒绝了输入，请检查字段、凭据和操作条件。")
-        default: throw RemoteManagementError("远端管理请求失败（HTTP \(http.statusCode)）。请刷新后重试。")
+        case 429: throw RemoteManagementError("请求过于频繁，请稍后手动刷新。")
+        case 400, 422: throw RemoteManagementError("网关拒绝了输入，请检查填写内容和操作条件。")
+        default: throw RemoteManagementError("远端请求失败（HTTP \(http.statusCode)）。请刷新后重试。")
         }
         do { return try JSONDecoder().decode(T.self, from: data) }
-        catch { throw RemoteManagementError("远端管理响应格式不兼容。", invalidatesIdentity: true) }
+        catch { throw RemoteManagementError("远端响应格式不兼容。", invalidatesIdentity: true) }
     }
 }

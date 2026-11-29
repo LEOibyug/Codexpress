@@ -3,13 +3,15 @@ import XCTest
 
 @MainActor
 final class GatewayIntegrationFilesTests: XCTestCase {
-    func testDeviceIdentityAndSidebarDataDoNotCrossTargetsOrConsumers() async throws {
+    func testDeviceIdentityAndSidebarDataDoNotCrossTargetsOrUsersOrConsumers() async throws {
         let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath()
         let dir = project.appendingPathComponent(".runtime/tmp/integrations-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let bridge = GatewayIntegrationFiles(directory: dir)
-        let a = "https://a.example", b = "https://b.example", keyA = "cxr-" + String(repeating: "a", count: 64)
-        let keyB = "cxr-" + String(repeating: "b", count: 64)
+        let a = "https://a.example", b = "https://b.example"
+        let keyUser1 = "cxr-" + String(repeating: "a", count: 64)
+        let keyUser2 = "cxr-" + String(repeating: "b", count: 64)
+        let keyOtherHost = "cxr-" + String(repeating: "c", count: 64)
         func record(_ filename: String) throws -> [String: Any] {
             let file = dir.appendingPathComponent(filename)
             let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
@@ -17,28 +19,65 @@ final class GatewayIntegrationFilesTests: XCTestCase {
             return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         }
         let omp = "gateway-integrations.json", cmux = "cmux-gateway.json"
-        try bridge.selectRemote(endpoint: a, instanceID: "one")
-        let issued = await bridge.prepareOMP(endpoint: a, instanceID: "one") { ("device-a", keyA) }
+
+        try bridge.selectRemote(endpoint: a, instanceID: "one", userID: "user-1")
+        let issued = await bridge.prepareOMP(endpoint: a, instanceID: "one", userID: "user-1") { ("device-u1", keyUser1) }
         XCTAssertNil(issued)
-        XCTAssertEqual(try record(omp)["device_key"] as? String, keyA)
-        let pool = RemotePoolSnapshot(instanceID: "one", revision: "r1", mode: "auto", sources: [.init(id: "src", name: "A", kind: "api", enabled: true, priority: 0)])
-        let runtime = Data(#"{"inflight":2,"sources":[{"id":"src","active_requests":2,"api_key":"private-upstream","balance":{"amount":0.5,"raw":"private-upstream"}}]}"#.utf8)
-        try bridge.publish(pool: pool, runtime: runtime, fetchedAt: Date())
-        let json = try Data(contentsOf: dir.appendingPathComponent(cmux)); let payload = String(decoding: json, as: UTF8.self)
-        XCTAssertFalse(payload.contains(keyA)); XCTAssertFalse(payload.contains("private-upstream"))
-        let snapshot = try XCTUnwrap(try record(cmux)["snapshot"] as? [String: Any]); let rows = try XCTUnwrap(snapshot["sources"] as? [[String: Any]])
-        XCTAssertEqual(rows.first?["active_requests"] as? Int, 2)
-        try bridge.selectRemote(endpoint: b, instanceID: "two")
-        XCTAssertNil(try record(omp)["device_key"]); XCTAssertNil(try record(cmux)["snapshot"])
-        // A delayed mint must never publish B's key after switching back to A.
-        _ = await bridge.prepareOMP(endpoint: b, instanceID: "two") {
-            try bridge.selectRemote(endpoint: a, instanceID: "one")
-            return ("device-b", keyB)
+        XCTAssertEqual(try record(omp)["device_key"] as? String, keyUser1)
+        XCTAssertEqual(try record(omp)["user_id"] as? String, "user-1")
+
+        let userSnapshot = RemoteUserSnapshot(
+            instanceID: "one",
+            version: "0.4.0",
+            user: RemoteUserProfile(
+                id: "user-1",
+                name: "张三",
+                enabled: true,
+                expiresAt: nil,
+                expired: false,
+                limits: RemoteUserLimits(maxConcurrentRequests: 4, rpm: 60, dailyUSD: 10.0, monthlyUSD: 100.0, totalUSD: nil, dailyTokens: nil, monthlyTokens: nil),
+                activeRequests: 2,
+                totals: RemoteUserTotals(dailyUSD: 1.5, monthlyUSD: 12.0, totalUSD: 30.0, dailyTokens: 1000, monthlyTokens: 8000, totalTokens: 20000),
+                dayStart: 1000,
+                nextDayStart: 87400,
+                monthStart: 0,
+                nextMonthStart: 2592000,
+                timezoneOffsetMinutes: 480,
+                quotaExceeded: false
+            ),
+            loadID: UUID()
+        )
+        try bridge.publish(user: userSnapshot, fetchedAt: Date())
+        let json = try Data(contentsOf: dir.appendingPathComponent(cmux))
+        let payload = String(decoding: json, as: UTF8.self)
+        XCTAssertFalse(payload.contains(keyUser1))
+        let cmuxDoc = try record(cmux)
+        XCTAssertNil(cmuxDoc["device_key"])
+        XCTAssertEqual(cmuxDoc["scope"] as? String, "user")
+        let userField = try XCTUnwrap(cmuxDoc["user"] as? [String: Any])
+        XCTAssertEqual(userField["id"] as? String, "user-1")
+        XCTAssertEqual(userField["active_requests"] as? Int, 2)
+
+        // Switching user on the same gateway must not reuse the previous user's OMP key.
+        try bridge.selectRemote(endpoint: a, instanceID: "one", userID: "user-2")
+        XCTAssertNil(try record(omp)["device_key"])
+        let issued2 = await bridge.prepareOMP(endpoint: a, instanceID: "one", userID: "user-2") { ("device-u2", keyUser2) }
+        XCTAssertNil(issued2)
+        XCTAssertEqual(try record(omp)["device_key"] as? String, keyUser2)
+
+        // A delayed mint for another target must never overwrite after switching back.
+        try bridge.selectRemote(endpoint: b, instanceID: "two", userID: "user-x")
+        _ = await bridge.prepareOMP(endpoint: b, instanceID: "two", userID: "user-x") {
+            try bridge.selectRemote(endpoint: a, instanceID: "one", userID: "user-1")
+            return ("device-b", keyOtherHost)
         }
         XCTAssertNil(try record(omp)["device_key"])
-        let reused = await bridge.prepareOMP(endpoint: a, instanceID: "one") { XCTFail("unexpected second mint"); return ("", "") }
-        XCTAssertNil(reused); XCTAssertEqual(try record(omp)["device_key"] as? String, keyA)
+        let reused = await bridge.prepareOMP(endpoint: a, instanceID: "one", userID: "user-1") { XCTFail("unexpected second mint"); return ("", "") }
+        XCTAssertNil(reused)
+        XCTAssertEqual(try record(omp)["device_key"] as? String, keyUser1)
+
         try bridge.selectLocal()
-        XCTAssertNil(try record(omp)["device_key"]); XCTAssertEqual(try record(cmux)["mode"] as? String, "local")
+        XCTAssertNil(try record(omp)["device_key"])
+        XCTAssertEqual(try record(cmux)["mode"] as? String, "local")
     }
 }
