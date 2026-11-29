@@ -228,6 +228,7 @@ final class GatewayIntegrationFiles {
 
         var envelope = fields(target)
         envelope["scope"] = "user"
+        envelope["show_sources"] = user.showSources
         envelope["user"] = userInfo
         envelope["fetched_at"] = fetchedAt.timeIntervalSince1970
         if let runtime = snapshot.visibleRuntime, case .object = runtime {

@@ -38,6 +38,8 @@ struct RemoteMenuUser {
     let monthlyUSD: Double
     let monthlyUSDLimit: Double?
     let timezoneLabel: String
+    let showsSources: Bool
+    let hasSourceStatus: Bool
     let sources: [JSONValue]
 
     init(_ snapshot: RemoteUserSnapshot) {
@@ -64,13 +66,25 @@ struct RemoteMenuUser {
         monthlyUSD = u.totals.monthlyUSD
         monthlyUSDLimit = u.limits.monthlyUSD
         timezoneLabel = remoteTimezoneLabel(u.timezoneOffsetMinutes)
-        sources = Array((snapshot.visibleRuntime?["sources"].array ?? [])
-            .filter { $0["name"].string != nil }.prefix(4))
+        showsSources = u.showSources
+        let reportedSources = snapshot.visibleRuntime?["sources"]
+        if case .array = reportedSources {
+            hasSourceStatus = true
+        } else {
+            hasSourceStatus = false
+        }
+        sources = (reportedSources?.array ?? []).filter { $0["name"].string != nil }.sorted {
+            let lhs = $0["priority"].number ?? 0
+            let rhs = $1["priority"].number ?? 0
+            if lhs != rhs { return lhs < rhs }
+            return ($0["id"].string ?? "") < ($1["id"].string ?? "")
+        }
     }
 }
 
 struct RemoteGatewayMenuHost: View {
     @EnvironmentObject private var management: RemoteGatewayManagement
+    @State private var windowActive = false
 
     var body: some View {
         let user = management.userSnapshot
@@ -88,7 +102,8 @@ struct RemoteGatewayMenuHost: View {
                 if management.remoteSelected { AppDelegate.current?.showSettings(destination: page) }
             }
         )
-        .background(WindowOpenRefresh(refresh: refresh))
+        .environment(\.windowIsActive, windowActive)
+        .background(WindowOpenRefresh(refresh: refresh, activityChanged: { windowActive = $0 }))
     }
 
     private func refresh() {
@@ -161,6 +176,7 @@ struct RemoteGatewayMenu: View {
             }.padding(10).background(AppPalette.well, in: RoundedRectangle(cornerRadius: 9))
 
             if let user {
+                sourcePool(user)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("个人配额").font(AppTypography.caption.weight(.semibold))
@@ -172,17 +188,6 @@ struct RemoteGatewayMenu: View {
                         Divider()
                         quotaRow("本月费用", used: user.monthlyUSD, limit: user.monthlyUSDLimit)
                     }.padding(11).cardSurface()
-                }
-                if !user.sources.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("来源状态").font(AppTypography.caption.weight(.semibold)).padding(.horizontal, 2)
-                        VStack(alignment: .leading, spacing: 7) {
-                            ForEach(user.sources.indices, id: \.self) { index in
-                                if index > 0 { Divider() }
-                                sourceRow(user.sources[index])
-                            }
-                        }.padding(11).cardSurface()
-                    }
                 }
             }
 
@@ -207,24 +212,72 @@ struct RemoteGatewayMenu: View {
         }.font(AppTypography.small)
     }
 
-    private func sourceRow(_ source: JSONValue) -> some View {
-        let state: String
-        if source["enabled"].bool == false {
-            state = "已停用"
-        } else {
-            state = switch source["health"].string {
-            case "ready": "可用"
-            case "exhausted": "额度耗尽"
-            case "auth_required": "需要登录"
-            case "proxy_error": "代理异常"
-            case "cooldown": "冷却中"
-            default: "状态未知"
+    private func sourcePool(_ user: RemoteMenuUser) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("来源池").font(AppTypography.caption.weight(.semibold))
+                Spacer()
+                if user.sources.count > 4 {
+                    Text("显示前 4 / \(user.sources.count) 个")
+                        .font(AppTypography.small).foregroundStyle(.secondary)
+                }
+            }.padding(.horizontal, 2)
+            if user.sources.isEmpty {
+                Text(!user.showsSources ? "无来源状态权限" : user.hasSourceStatus ? "暂无来源" : "暂无来源状态")
+                    .font(AppTypography.small).foregroundStyle(.secondary)
+                    .padding(11).frame(maxWidth: .infinity, alignment: .leading).cardSurface()
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(user.sources.prefix(4).enumerated()), id: \.offset) { index, source in
+                        if index > 0 { Divider().padding(.leading, 13) }
+                        sourceRow(source)
+                    }
+                }.padding(.horizontal, 11).cardSurface()
             }
         }
-        return HStack(spacing: 8) {
-            Text(source["name"].string ?? "").lineLimit(1)
-            Spacer()
-            Text(state).foregroundStyle(.secondary)
-        }.font(AppTypography.small)
+    }
+
+    private func sourceRow(_ source: JSONValue) -> some View {
+        let enabled = source["enabled"].bool != false
+        let health = source["health"].string
+        let quota = source["quota"]
+        let balance = source["balance"]
+        let credits = source["credits"]["available_count"].number
+        return HStack(alignment: .top, spacing: 8) {
+            ActivityDot(color: enabled && health == "ready" ? .green : .secondary,
+                        active: (source["active_requests"].number ?? 0) > 0).padding(.top, 5)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    Text(source["name"].string ?? "").font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    if quota["stale"].bool == true {
+                        Image(systemName: "clock").foregroundStyle(.orange).help("显示上次获取的额度")
+                    }
+                    Spacer(minLength: 3)
+                    Text(enabled ? healthLabel(health) : "已停用").foregroundStyle(.secondary)
+                }.font(.system(size: 10))
+                if source["kind"].string == "official" && !quota["windows"].array.isEmpty {
+                    HStack(alignment: .center, spacing: 8) {
+                        MenuSourceQuota(quota: quota)
+                        if let credits, credits > 0 {
+                            Label(credits.formatted(.number.precision(.fractionLength(0))), systemImage: "ticket")
+                                .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                                .foregroundStyle(.secondary).help("可用重置卡")
+                        }
+                    }
+                } else if let amount = balance["amount"].number, amount.isFinite, let currency = balance["currency"].string {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("余额").foregroundStyle(.secondary)
+                        Text(balanceMoney(amount, currency: currency))
+                            .font(AccountTypography.compactValue).monospacedDigit()
+                        if balance["estimated"].bool == true {
+                            Image(systemName: "function").foregroundStyle(.secondary).help("动态推算余额")
+                        }
+                        if balance["stale"].bool == true {
+                            Image(systemName: "clock").foregroundStyle(.orange).help("显示上次获取的余额")
+                        }
+                    }.font(.system(size: 10))
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.padding(.vertical, 9)
     }
 }

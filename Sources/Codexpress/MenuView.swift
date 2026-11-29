@@ -115,7 +115,7 @@ struct MenuView: View {
                 }
                 if source.official {
                     HStack(alignment: .center, spacing: 8) {
-                        compactQuota(model.state(source.id)["quota"])
+                        MenuSourceQuota(quota: live["quota"])
                         if availableCredits > 0 {
                             VStack(alignment: .trailing, spacing: 4) {
                                 Label("\(availableCredits)", systemImage: "ticket")
@@ -137,9 +137,31 @@ struct MenuView: View {
         }.padding(.vertical, 9)
     }
 
-    private func compactQuota(_ quota: JSONValue) -> some View {
+    private var footer: some View {
+        VStack(spacing: 9) {
+            Divider()
+            HStack(spacing: 10) {
+                Button { showSettings() } label: { Label("打开主窗口", systemImage: "macwindow") }
+                if !model.running { Button("重试启动") { model.retry() }.disabled(model.busy) }
+                Spacer(minLength: 4)
+                Button { showSettings(.usage) } label: { Image(systemName: "chart.bar.xaxis") }
+                    .help("查看用量与连接日志").accessibilityLabel("查看用量")
+                Button { showSettings(.general) } label: { Image(systemName: "gearshape") }
+                    .help("应用设置").accessibilityLabel("应用设置")
+                Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q").foregroundStyle(.secondary)
+            }.buttonStyle(.borderless).font(.system(size: 11))
+        }
+    }
+
+    private func showSettings(_ destination: SettingsPage? = nil) { AppDelegate.current?.showSettings(destination: destination) }
+}
+
+struct MenuSourceQuota: View {
+    let quota: JSONValue
+
+    var body: some View {
         let overview = QuotaOverview(quota)
-        return HStack(alignment: .top, spacing: 14) {
+        HStack(alignment: .top, spacing: 14) {
             ForEach(overview.mainWindows) { window in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -162,24 +184,6 @@ struct MenuView: View {
         return Date(timeIntervalSince1970: resetAt)
             .formatted(.dateTime.month().day().hour().minute().locale(Locale(identifier: "zh_CN"))) + " 重置"
     }
-
-    private var footer: some View {
-        VStack(spacing: 9) {
-            Divider()
-            HStack(spacing: 10) {
-                Button { showSettings() } label: { Label("打开主窗口", systemImage: "macwindow") }
-                if !model.running { Button("重试启动") { model.retry() }.disabled(model.busy) }
-                Spacer(minLength: 4)
-                Button { showSettings(.usage) } label: { Image(systemName: "chart.bar.xaxis") }
-                    .help("查看用量与连接日志").accessibilityLabel("查看用量")
-                Button { showSettings(.general) } label: { Image(systemName: "gearshape") }
-                    .help("应用设置").accessibilityLabel("应用设置")
-                Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q").foregroundStyle(.secondary)
-            }.buttonStyle(.borderless).font(.system(size: 11))
-        }
-    }
-
-    private func showSettings(_ destination: SettingsPage? = nil) { AppDelegate.current?.showSettings(destination: destination) }
 }
 
 // MenuBarExtra can retain its hosting view while hidden, so a SwiftUI task
