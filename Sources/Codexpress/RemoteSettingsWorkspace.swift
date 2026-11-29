@@ -5,7 +5,7 @@ struct RemoteSettingsWorkspace: View {
 
     private var normalizedPage: SettingsPage {
         switch page {
-        case .overview, .connections, .usage: page
+        case .overview, .models, .connections, .usage: page
         default: .overview
         }
     }

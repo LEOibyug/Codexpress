@@ -35,6 +35,7 @@ struct RemoteGatewayConsole: View {
     @EnvironmentObject private var management: RemoteGatewayManagement
     let page: SettingsPage
     @State private var choosingGateway = false
+    @State private var modelRefreshID = UUID()
 
     private var pageTitle: String {
         switch page {
@@ -56,7 +57,12 @@ struct RemoteGatewayConsole: View {
         ScrollView {
             VStack(alignment: .leading, spacing: AppMetrics.sectionSpacing) {
                 PageHeading(pageTitle, subtitle: subtitle) {
-                    Button("刷新") { Task { await management.refresh() } }.disabled(management.busy || management.legacyTokenMigrationRequired)
+                    Button("刷新") {
+                        Task {
+                            await management.refresh()
+                            if page == .models { modelRefreshID = UUID() }
+                        }
+                    }.disabled(management.busy || management.legacyTokenMigrationRequired)
                 }
                 RemoteGatewayFreshness()
                 if management.legacyTokenMigrationRequired {
@@ -74,9 +80,10 @@ struct RemoteGatewayConsole: View {
                     Group {
                         switch page {
                         case .overview: RemoteConsoleOverview(target: target)
+                        case .models: RemoteConsoleModels(target: target, refreshID: modelRefreshID)
                         case .connections: RemoteConsoleDevices(target: target)
                         case .usage: RemoteConsoleUsage(target: target)
-                        case .sources, .models, .general: EmptyView()
+                        case .sources, .general: EmptyView()
                         }
                     }.id(page).id(management.targetGeneration)
                 } else if management.busy {

@@ -38,6 +38,7 @@ struct RemoteMenuUser {
     let monthlyUSD: Double
     let monthlyUSDLimit: Double?
     let timezoneLabel: String
+    let sources: [JSONValue]
 
     init(_ snapshot: RemoteUserSnapshot) {
         let u = snapshot.user
@@ -63,6 +64,8 @@ struct RemoteMenuUser {
         monthlyUSD = u.totals.monthlyUSD
         monthlyUSDLimit = u.limits.monthlyUSD
         timezoneLabel = remoteTimezoneLabel(u.timezoneOffsetMinutes)
+        sources = Array((snapshot.visibleRuntime?["sources"].array ?? [])
+            .filter { $0["name"].string != nil }.prefix(4))
     }
 }
 
@@ -170,12 +173,24 @@ struct RemoteGatewayMenu: View {
                         quotaRow("本月费用", used: user.monthlyUSD, limit: user.monthlyUSDLimit)
                     }.padding(11).cardSurface()
                 }
+                if !user.sources.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("来源状态").font(AppTypography.caption.weight(.semibold)).padding(.horizontal, 2)
+                        VStack(alignment: .leading, spacing: 7) {
+                            ForEach(user.sources.indices, id: \.self) { index in
+                                if index > 0 { Divider() }
+                                sourceRow(user.sources[index])
+                            }
+                        }.padding(11).cardSurface()
+                    }
+                }
             }
 
             if let message { InfoNote(text: message, color: .orange) }
             Divider()
             HStack(spacing: 12) {
                 Button { openPage(.overview) } label: { Label("概览", systemImage: "macwindow") }
+                Button { openPage(.models) } label: { Label("模型", systemImage: "cube") }
                 Button { openPage(.connections) } label: { Label("我的设备", systemImage: "cable.connector") }
                 Button { openPage(.usage) } label: { Label("我的用量", systemImage: "chart.bar.xaxis") }
                 Spacer(minLength: 4)
@@ -189,6 +204,27 @@ struct RemoteGatewayMenu: View {
             Text(title).foregroundStyle(.secondary)
             Spacer()
             Text("\(remoteMoney(used)) / \(limit.map(remoteMoney) ?? "不限")").monospacedDigit().fontWeight(.medium)
+        }.font(AppTypography.small)
+    }
+
+    private func sourceRow(_ source: JSONValue) -> some View {
+        let state: String
+        if source["enabled"].bool == false {
+            state = "已停用"
+        } else {
+            state = switch source["health"].string {
+            case "ready": "可用"
+            case "exhausted": "额度耗尽"
+            case "auth_required": "需要登录"
+            case "proxy_error": "代理异常"
+            case "cooldown": "冷却中"
+            default: "状态未知"
+            }
+        }
+        return HStack(spacing: 8) {
+            Text(source["name"].string ?? "").lineLimit(1)
+            Spacer()
+            Text(state).foregroundStyle(.secondary)
         }.font(AppTypography.small)
     }
 }

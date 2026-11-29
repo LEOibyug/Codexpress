@@ -25,7 +25,7 @@ struct SettingsView: View {
     @State private var choosingGateway = false
     @State private var page: SettingsPage? = .overview
     @State private var connectionSection: ConnectionSection = .codex
-    private var remotePages: [SettingsPage] { [.overview, .connections, .usage] }
+    private var remotePages: [SettingsPage] { [.overview, .models, .connections, .usage] }
     private func remotePage(for candidate: SettingsPage?) -> SettingsPage {
         let selected = candidate ?? .overview
         return remotePages.contains(selected) ? selected : .overview

@@ -26,7 +26,7 @@ final class GatewayIntegrationFilesTests: XCTestCase {
         XCTAssertEqual(try record(omp)["device_key"] as? String, keyUser1)
         XCTAssertEqual(try record(omp)["user_id"] as? String, "user-1")
 
-        let userSnapshot = RemoteUserSnapshot(
+        var userSnapshot = RemoteUserSnapshot(
             instanceID: "one",
             version: "0.4.0",
             user: RemoteUserProfile(
@@ -47,6 +47,7 @@ final class GatewayIntegrationFilesTests: XCTestCase {
             ),
             loadID: UUID()
         )
+        userSnapshot.runtime = .object(["sources": .array([.object(["id": .string("source"), "name": .string("测试来源")])])])
         try bridge.publish(user: userSnapshot, fetchedAt: Date())
         let json = try Data(contentsOf: dir.appendingPathComponent(cmux))
         let payload = String(decoding: json, as: UTF8.self)
@@ -54,9 +55,32 @@ final class GatewayIntegrationFilesTests: XCTestCase {
         let cmuxDoc = try record(cmux)
         XCTAssertNil(cmuxDoc["device_key"])
         XCTAssertEqual(cmuxDoc["scope"] as? String, "user")
+        XCTAssertNil(cmuxDoc["snapshot"])
+        XCTAssertTrue(RemoteMenuUser(userSnapshot).sources.isEmpty)
         let userField = try XCTUnwrap(cmuxDoc["user"] as? [String: Any])
         XCTAssertEqual(userField["id"] as? String, "user-1")
         XCTAssertEqual(userField["active_requests"] as? Int, 2)
+
+        var status = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(userSnapshot)) as? [String: Any])
+        var profile = try XCTUnwrap(status["user"] as? [String: Any])
+        profile["show_sources"] = true
+        status["user"] = profile
+        status["runtime"] = ["sources": [[
+            "id": "source", "name": "测试来源", "kind": "official", "health": "ready",
+            "proxy": "opaque-fixture", "quota": ["account_id": "opaque-fixture", "windows": [
+                ["name": "primary", "used_percent": 12, "token": "opaque-fixture"]
+            ]]
+        ]]]
+        let authorized = try JSONDecoder().decode(RemoteUserSnapshot.self, from: JSONSerialization.data(withJSONObject: status))
+        try bridge.publish(user: authorized, fetchedAt: Date())
+        let cached = try record(cmux)
+        let projected = try XCTUnwrap(cached["snapshot"] as? [String: Any])
+        let rows = try XCTUnwrap(projected["sources"] as? [[String: Any]])
+        XCTAssertEqual(rows.first?["name"] as? String, "测试来源")
+        XCTAssertEqual(RemoteMenuUser(authorized).sources.count, 1)
+        XCTAssertFalse(String(decoding: try JSONSerialization.data(withJSONObject: projected), as: UTF8.self).contains("opaque-fixture"))
+        try bridge.publish(user: userSnapshot, fetchedAt: Date())
+        XCTAssertNil(try record(cmux)["snapshot"])
 
         // Switching user on the same gateway must not reuse the previous user's OMP key.
         try bridge.selectRemote(endpoint: a, instanceID: "one", userID: "user-2")

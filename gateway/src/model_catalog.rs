@@ -1,7 +1,8 @@
 use crate::{
-    model::AppState,
     compaction::ModelCompactionRule,
+    model::AppState,
     model_policy::{self, ClientKind},
+    users::UserModelRule,
 };
 use anyhow::{bail, Context, Result};
 use axum::{http::{request::Parts, StatusCode}, response::{IntoResponse, Response}, Json};
@@ -30,12 +31,26 @@ pub(crate) fn client(parts: &Parts) -> ClientKind {
 #[derive(Clone)]
 pub(crate) struct ModelClientRejection;
 
-pub(crate) async fn check_client(state: &Arc<AppState>, model: &str, client: ClientKind) -> Option<Response> {
-    let policies = state.model_policies.read().await;
-    (!model_policy::client_allowed(&policies, model, client)).then(|| {
+pub(crate) async fn check_client_for_user(
+    state: &Arc<AppState>,
+    model: &str,
+    client: ClientKind,
+    user_id: Option<&str>,
+) -> Option<Response> {
+    let admin_allowed = {
+        let policies = state.model_policies.read().await;
+        model_policy::client_allowed(&policies, model, client)
+    };
+    let user_allowed = user_id.is_none_or(|uid| state.users.model_allowed_for_client(uid, model, client));
+    (!admin_allowed || !user_allowed).then(|| {
+        let message = if !admin_allowed {
+            format!("模型 {model} 未向此接入端开放，请在模型设置中启用")
+        } else {
+            format!("当前用户已在个人模型设置中对当前接入端停用模型 {model}")
+        };
         let mut response = (StatusCode::BAD_REQUEST, Json(json!({"error":{
             "type":"invalid_request_error", "code":"model_not_enabled_for_client", "param":"model",
-            "message":format!("模型 {model} 未向此接入端开放，请在模型设置中启用")
+            "message":message
         }}))).into_response();
         response.extensions_mut().insert(ModelClientRejection);
         response
@@ -316,10 +331,40 @@ fn normalized_model(id: &str, metadata: Option<&Value>, rule: Option<&ModelCompa
     model
 }
 
+fn apply_user_budget(model: &mut Value, rule: Option<&UserModelRule>) {
+    let Some(rule) = rule else { return };
+    if rule.context_window.is_none() && rule.auto_compact_token_limit.is_none() {
+        return;
+    }
+    let server_max = model["max_context_window"]
+        .as_i64()
+        .or_else(|| model["context_window"].as_i64());
+    let effective_window = match (rule.context_window, server_max) {
+        (Some(user_window), Some(server_window)) => Some(user_window.min(server_window)),
+        (user_window, server_window) => user_window.or(server_window),
+    };
+    if let Some(window) = effective_window.filter(|_| rule.context_window.is_some()) {
+        model["context_window"] = json!(window);
+        model["max_context_window"] = json!(window);
+    }
+    if let Some(user_compact) = rule.auto_compact_token_limit {
+        let clamped = effective_window.map_or(user_compact, |w| user_compact.min(w));
+        model["auto_compact_token_limit"] = json!(clamped);
+    } else if let (Some(existing_compact), Some(window)) = (
+        model["auto_compact_token_limit"].as_i64(),
+        effective_window,
+    ) {
+        if existing_compact > window {
+            model["auto_compact_token_limit"] = json!(window);
+        }
+    }
+}
+
 pub(crate) struct Catalog {
     names: BTreeSet<String>,
     metadata: Arc<[Value]>,
     rules: Arc<[ModelCompactionRule]>,
+    user_rules: Vec<UserModelRule>,
     remote_compaction: BTreeSet<String>,
 }
 
@@ -328,7 +373,24 @@ struct CatalogSource {
     kind: String,
     models: Vec<String>,
 }
-pub(crate) async fn load(state: &Arc<AppState>, client: ClientKind) -> anyhow::Result<Catalog> {
+
+struct CatalogCandidates {
+    sources: Vec<CatalogSource>,
+    policies: Arc<[model_policy::ModelPolicy]>,
+    rules: Arc<[ModelCompactionRule]>,
+    metadata: Arc<[Value]>,
+    names: BTreeSet<String>,
+    discovery_failed: bool,
+}
+
+impl CatalogSource {
+    fn serves(&self, policies: &[model_policy::ModelPolicy], model: &str) -> bool {
+        model_policy::source_allowed(policies, model, &self.id)
+            && (self.models.is_empty() || self.models.iter().any(|id| id == model))
+    }
+}
+
+async fn collect_catalog_candidates(state: &Arc<AppState>) -> CatalogCandidates {
     let (sources, policies, rules) = {
         let _sync = state.routing_sync.lock().await;
         let settings = state.settings.read().await;
@@ -369,23 +431,151 @@ pub(crate) async fn load(state: &Arc<AppState>, client: ClientKind) -> anyhow::R
     drop(queries);
     names.extend(policies.iter().map(|policy| policy.model.clone()));
     names.extend(rules.iter().filter(|rule| rule.context_window.is_some() || rule.auto_compact_token_limit.is_some()).map(|rule| rule.model.clone()));
+    CatalogCandidates {
+        sources, policies, rules, metadata, names,
+        discovery_failed: discovery_attempted && !discovery_succeeded,
+    }
+}
+
+pub(crate) async fn load_for_user(
+    state: &Arc<AppState>,
+    client: ClientKind,
+    user_id: Option<&str>,
+) -> anyhow::Result<Catalog> {
+    let CatalogCandidates { sources, policies, rules, metadata, mut names, discovery_failed } =
+        collect_catalog_candidates(state).await;
     names.retain(|model| model != crate::images::MODEL
         && model_policy::client_allowed(&policies, model, client)
-        && sources.iter().any(|source| {
-            model_policy::source_allowed(&policies, model, &source.id)
-                && (source.models.is_empty() || source.models.iter().any(|id| id == model))
-        }));
-    if names.is_empty() && discovery_attempted && !discovery_succeeded {
+        && sources.iter().any(|source| source.serves(&policies, model)));
+    if names.is_empty() && discovery_failed {
         anyhow::bail!("无法获取来源模型列表，请先在来源页刷新或手动填写");
     }
+    let user_rules = user_id.map(|uid| state.users.model_rules(uid)).transpose()?.unwrap_or_default();
+    names.retain(|model| user_rules.iter().find(|rule| rule.model == *model)
+        .is_none_or(|rule| rule.allows_client(client)));
     let remote_compaction = names.iter().filter(|model| {
-        sources.iter().any(|source| {
-            source.kind != "google"
-                && model_policy::source_allowed(&policies, model, &source.id)
-                && (source.models.is_empty() || source.models.iter().any(|id| id == *model))
-        })
+        sources.iter().any(|source| source.kind != "google" && source.serves(&policies, model))
     }).cloned().collect();
-    Ok(Catalog { names, metadata, rules, remote_compaction })
+    Ok(Catalog { names, metadata, rules, user_rules, remote_compaction })
+}
+
+/// Projects server-enabled models and the selected user's overrides for a trusted remote host.
+pub async fn enabled_models_for_user(
+    state: &Arc<AppState>,
+    user_id: Option<&str>,
+) -> anyhow::Result<Vec<Value>> {
+    let CatalogCandidates { sources, policies, rules, metadata, names, discovery_failed } =
+        collect_catalog_candidates(state).await;
+    let user_rules = user_id.map(|uid| state.users.model_rules(uid)).transpose()?.unwrap_or_default();
+    let non_image_clients = [ClientKind::Codex, ClientKind::Omp, ClientKind::Chatbot];
+    let mut output = Vec::new();
+
+    for id in names {
+        if id == crate::images::MODEL {
+            continue;
+        }
+        let has_source = sources.iter().any(|source| source.serves(&policies, &id));
+        if !has_source {
+            continue;
+        }
+        let allowed_clients: Vec<ClientKind> = non_image_clients
+            .iter()
+            .copied()
+            .filter(|&client| model_policy::client_allowed(&policies, &id, client))
+            .collect();
+        if allowed_clients.is_empty() {
+            continue;
+        }
+        output.push(project_user_model_entry(
+            &id,
+            metadata.iter().find(|entry| entry["slug"] == id),
+            rules.iter().find(|rule| rule.model == id),
+            user_rules.iter().find(|rule| rule.model == id),
+            &allowed_clients,
+        ));
+    }
+
+    let mut image_clients = Vec::new();
+    if crate::images::discoverable_for(state, ClientKind::Omp).await {
+        image_clients.push(ClientKind::Omp);
+    }
+    if crate::images::discoverable_for(state, ClientKind::Images).await {
+        image_clients.push(ClientKind::Images);
+    }
+    if !image_clients.is_empty() {
+        let mut entry = project_user_model_entry(
+            crate::images::MODEL,
+            None,
+            None,
+            user_rules.iter().find(|rule| rule.model == crate::images::MODEL),
+            &image_clients,
+        );
+        entry["name"] = json!("GPT Image 2");
+        entry["kind"] = json!("image");
+        entry["input"] = json!(["text", "image"]);
+        entry["server_max_context_window"] = Value::Null;
+        entry["server_default_auto_compact_token_limit"] = Value::Null;
+        entry["effective_context_window"] = Value::Null;
+        entry["effective_auto_compact_token_limit"] = Value::Null;
+        output.push(entry);
+    }
+
+    if output.is_empty() && discovery_failed {
+        anyhow::bail!("无法获取来源模型列表，请先在来源页刷新或手动填写");
+    }
+    Ok(output)
+}
+
+fn project_user_model_entry(
+    id: &str,
+    metadata: Option<&Value>,
+    server_rule: Option<&ModelCompactionRule>,
+    user_rule: Option<&UserModelRule>,
+    allowed_clients: &[ClientKind],
+) -> Value {
+    let base = normalized_model(id, metadata, server_rule);
+    let server_max = base["max_context_window"]
+        .as_i64()
+        .or_else(|| base["context_window"].as_i64());
+    let server_compact = base["auto_compact_token_limit"].as_i64();
+
+    let mut effective = base.clone();
+    apply_user_budget(&mut effective, user_rule);
+    let effective_window = effective["max_context_window"]
+        .as_i64()
+        .or_else(|| effective["context_window"].as_i64());
+    let effective_compact = effective["auto_compact_token_limit"].as_i64();
+
+    let user_enabled = user_rule.is_none_or(|r| r.enabled);
+    let user_clients: Vec<ClientKind> = match user_rule.and_then(|r| r.clients.as_ref()) {
+        Some(custom) => allowed_clients
+            .iter()
+            .copied()
+            .filter(|client| custom.contains(client))
+            .collect(),
+        None => allowed_clients.to_vec(),
+    };
+
+    json!({
+        "id": id,
+        "name": base.get("name").cloned().unwrap_or_else(|| json!(id)),
+        "kind": base.get("kind").cloned().unwrap_or(Value::Null),
+        "input": base.get("input").cloned().unwrap_or(Value::Null),
+        "max_output_tokens": base.get("max_output_tokens").cloned().unwrap_or(Value::Null),
+        "reasoning": base.get("reasoning").cloned().unwrap_or(Value::Null),
+        "supported_reasoning_levels": base.get("supported_reasoning_levels").cloned().unwrap_or(Value::Null),
+        "cost": base.get("cost").cloned().unwrap_or(Value::Null),
+        "allowed_clients": allowed_clients,
+        "server_max_context_window": server_max,
+        "server_default_auto_compact_token_limit": server_compact,
+        "user_enabled": user_enabled,
+        "user_clients": user_clients,
+        "user_clients_inherited": user_rule.is_none_or(|rule| rule.clients.is_none()),
+        "user_context_window": user_rule.and_then(|r| r.context_window),
+        "user_auto_compact_token_limit": user_rule.and_then(|r| r.auto_compact_token_limit),
+        "effective_context_window": effective_window,
+        "effective_auto_compact_token_limit": effective_compact,
+    })
 }
 
 impl Catalog {
@@ -399,14 +589,23 @@ impl Catalog {
         }
         metadata.retain(|entry| entry["slug"].as_str().is_some_and(|id| self.names.contains(id)));
         let rules: Vec<_> = self.rules.iter().filter(|rule| self.names.contains(&rule.model)).cloned().collect();
-        crate::compaction::catalog_from_value(json!({"models":metadata}), &toml_edit::DocumentMut::new(), &rules)
+        let mut doc = crate::compaction::catalog_from_value(json!({"models":metadata}), &toml_edit::DocumentMut::new(), &rules)?;
+        if let Some(entries) = doc["models"].as_array_mut() {
+            for entry in entries {
+                let rule = self.user_rules.iter().find(|rule| entry["slug"] == rule.model);
+                apply_user_budget(entry, rule);
+            }
+        }
+        Ok(doc)
     }
     pub(crate) fn models(self) -> Vec<Value> {
         let remote_compaction = self.remote_compaction;
         let metadata = self.metadata;
         let rules = self.rules;
+        let user_rules = self.user_rules;
         self.names.into_iter().map(|id| {
             let mut model = normalized_model(&id, metadata.iter().find(|model| model["slug"] == id), rules.iter().find(|rule| rule.model == id));
+            apply_user_budget(&mut model, user_rules.iter().find(|rule| rule.model == id));
             if !remote_compaction.contains(&id) {
                 model["remote_compaction"] = Value::Bool(false);
             }
@@ -447,7 +646,7 @@ mod tests {
         assert_eq!(info_model["local_metadata"], true);
         assert_eq!(info_model["default_max_context_window"], 600000);
         assert_eq!(info_model["default_auto_compact_token_limit"], 400000);
-        let omp_models = load(&state, ClientKind::Omp).await.unwrap().models();
+        let omp_models = load_for_user(&state, ClientKind::Omp, None).await.unwrap().models();
         assert_eq!(omp_models[0]["context_window"], 600000);
         assert_eq!(omp_models[0]["auto_compact_token_limit"], 540000);
 
@@ -459,6 +658,99 @@ mod tests {
 
         replace_metadata(&state, json!({"reset":true})).await.unwrap();
         assert_eq!(budgets_revision(&state).await, baseline);
-        assert_eq!(load(&state, ClientKind::Omp).await.unwrap().models()[0]["context_window"], 300000);
+        assert_eq!(load_for_user(&state, ClientKind::Omp, None).await.unwrap().models()[0]["context_window"], 300000);
+    }
+
+    #[tokio::test]
+    async fn user_model_rules_filter_and_clamp_budgets_per_user() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let state = AppState::new(dir.path().to_owned(), 0, "fixture".into()).unwrap();
+        let source = serde_json::from_value(json!({
+            "id":"fixture","name":"Secret Upstream","kind":"api","base_url":"http://127.0.0.1:1","enabled":true,
+            "priority":1,"proxy":{"mode":"direct"},"models":["gpt-6.1-sol","gpt-6.2-sol"],"secret":{"api_key":"fixture"}
+        })).unwrap();
+        state.sources.write().await.push(crate::model::SourceRuntime::new(source));
+        *state.model_policies.write().await = Arc::from([
+            crate::model_policy::ModelPolicy {
+                model: "gpt-6.1-sol".into(),
+                source_ids: None,
+                clients: vec![ClientKind::Codex, ClientKind::Omp],
+            },
+            crate::model_policy::ModelPolicy {
+                model: "gpt-6.2-sol".into(),
+                source_ids: None,
+                clients: vec![ClientKind::Omp],
+            },
+        ]);
+        *state.model_compaction.write().await = Arc::from([ModelCompactionRule {
+            model: "gpt-6.1-sol".into(),
+            context_window: Some(200_000),
+            auto_compact_token_limit: Some(150_000),
+        }]);
+        state.users.sync(crate::users::UserSyncConfig {
+            timezone_offset_minutes: 480,
+            users: vec![
+                crate::users::UserRecord {
+                    id: "u1".into(),
+                    name: "Alice".into(),
+                    enabled: true,
+                    expires_at: None,
+                    limits: Default::default(),
+                    model_rules: vec![
+                        UserModelRule {
+                            model: "gpt-6.1-sol".into(),
+                            enabled: true,
+                            clients: None,
+                            context_window: Some(180_000),
+                            auto_compact_token_limit: Some(175_000),
+                        },
+                        UserModelRule {
+                            model: "gpt-6.2-sol".into(),
+                            enabled: false,
+                            clients: None,
+                            context_window: None,
+                            auto_compact_token_limit: None,
+                        },
+                    ],
+                },
+                crate::users::UserRecord {
+                    id: "u2".into(),
+                    name: "Bob".into(),
+                    enabled: true,
+                    expires_at: None,
+                    limits: Default::default(),
+                    model_rules: Vec::new(),
+                },
+            ],
+            peer_users: Default::default(),
+        }).unwrap();
+
+        let u1_models = load_for_user(&state, ClientKind::Omp, Some("u1")).await.unwrap().models();
+        assert_eq!(u1_models.len(), 1);
+        assert_eq!(u1_models[0]["id"], "gpt-6.1-sol");
+        assert_eq!(u1_models[0]["context_window"], 180_000);
+        assert_eq!(u1_models[0]["auto_compact_token_limit"], 175_000);
+
+        let u1_codex = load_for_user(&state, ClientKind::Codex, Some("u1")).await.unwrap().codex().unwrap();
+        let u1_entry = u1_codex["models"].as_array().unwrap().iter().find(|m| m["slug"] == "gpt-6.1-sol").unwrap();
+        assert_eq!(u1_entry["context_window"], 180_000);
+        assert_eq!(u1_entry["max_context_window"], 180_000);
+        assert_eq!(u1_entry["auto_compact_token_limit"], 175_000);
+
+        // Bob is unaffected and sees both models with server defaults.
+        let u2_models = load_for_user(&state, ClientKind::Omp, Some("u2")).await.unwrap().models();
+        assert_eq!(u2_models.len(), 2);
+
+        // Enabled list for u1 never leaks Secret Upstream name and exposes server_max vs user_effective.
+        let listed = enabled_models_for_user(&state, Some("u1")).await.unwrap();
+        assert!(!serde_json::to_string(&listed).unwrap().contains("Secret Upstream"));
+        let entry = listed.iter().find(|m| m["id"] == "gpt-6.1-sol").unwrap();
+        assert_eq!(entry["server_max_context_window"], 200_000);
+        assert_eq!(entry["effective_context_window"], 180_000);
+        assert_eq!(entry["effective_auto_compact_token_limit"], 175_000);
+
+        // Enforcement check rejects disabled model for u1 but allows for u2.
+        assert!(check_client_for_user(&state, "gpt-6.2-sol", ClientKind::Omp, Some("u1")).await.is_some());
+        assert!(check_client_for_user(&state, "gpt-6.2-sol", ClientKind::Omp, Some("u2")).await.is_none());
     }
 }

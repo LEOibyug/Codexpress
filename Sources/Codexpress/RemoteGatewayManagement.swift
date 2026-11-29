@@ -56,6 +56,7 @@ struct RemoteUserProfile: Codable, Equatable {
     let nextMonthStart: UInt64
     let timezoneOffsetMinutes: Int
     let quotaExceededReason: String?
+    let showSources: Bool
 
     var quotaExceeded: Bool { quotaExceededReason != nil }
 
@@ -71,6 +72,7 @@ struct RemoteUserProfile: Codable, Equatable {
         case nextMonthStart = "next_month_start"
         case timezoneOffsetMinutes = "timezone_offset_minutes"
         case quotaExceededReason = "quota_exceeded"
+        case showSources = "show_sources"
     }
 
     init(
@@ -87,7 +89,8 @@ struct RemoteUserProfile: Codable, Equatable {
         monthStart: UInt64,
         nextMonthStart: UInt64,
         timezoneOffsetMinutes: Int,
-        quotaExceededReason: String? = nil
+        quotaExceededReason: String? = nil,
+        showSources: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -103,6 +106,7 @@ struct RemoteUserProfile: Codable, Equatable {
         self.nextMonthStart = nextMonthStart
         self.timezoneOffsetMinutes = timezoneOffsetMinutes
         self.quotaExceededReason = quotaExceededReason
+        self.showSources = showSources
     }
 
     init(from decoder: Decoder) throws {
@@ -120,6 +124,7 @@ struct RemoteUserProfile: Codable, Equatable {
         monthStart = try c.decode(UInt64.self, forKey: .monthStart)
         nextMonthStart = try c.decode(UInt64.self, forKey: .nextMonthStart)
         timezoneOffsetMinutes = try c.decode(Int.self, forKey: .timezoneOffsetMinutes)
+        showSources = try c.decodeIfPresent(Bool.self, forKey: .showSources) ?? false
         if let reason = (try? c.decodeIfPresent(String.self, forKey: .quotaExceededReason)) ?? nil {
             quotaExceededReason = reason.isEmpty ? nil : reason
         } else if (try? c.decodeIfPresent(Bool.self, forKey: .quotaExceededReason)) == true {
@@ -145,6 +150,7 @@ struct RemoteUserProfile: Codable, Equatable {
         try c.encode(nextMonthStart, forKey: .nextMonthStart)
         try c.encode(timezoneOffsetMinutes, forKey: .timezoneOffsetMinutes)
         try c.encode(quotaExceededReason, forKey: .quotaExceededReason)
+        try c.encode(showSources, forKey: .showSources)
     }
 }
 
@@ -154,9 +160,11 @@ struct RemoteUserSnapshot: Codable, Equatable {
     let user: RemoteUserProfile
     // 不上网、不落盘：即使两个地址报告相同实例和用户，也不能互用旧会话状态。
     var loadID: UUID? = nil
+    var runtime: JSONValue? = nil
+    var visibleRuntime: JSONValue? { user.showSources ? runtime : nil }
 
     enum CodingKeys: String, CodingKey {
-        case instanceID = "instance_id", version, user
+        case instanceID = "instance_id", version, user, runtime
     }
 }
 
@@ -167,11 +175,12 @@ private struct RemoteUserStatus: Decodable {
     let version: String
     let capabilities: [String]?
     let user: RemoteUserProfile
+    let runtime: JSONValue?
 
     enum CodingKeys: String, CodingKey {
         case instanceID = "instance_id"
         case protocolVersion = "protocol"
-        case scope, version, capabilities, user
+        case scope, version, capabilities, user, runtime
     }
 }
 
@@ -524,7 +533,8 @@ final class RemoteGatewayManagement: ObservableObject {
             instanceID: status.instanceID,
             version: status.version,
             user: status.user,
-            loadID: targetID
+            loadID: targetID,
+            runtime: status.user.showSources ? status.runtime : nil
         )
         userSnapshot = verified
         capabilities = Set(status.capabilities ?? [])

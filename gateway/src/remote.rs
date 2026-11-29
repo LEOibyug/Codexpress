@@ -1,4 +1,5 @@
 //! Shared local/SSH inference ingress; management stays on the private Unix socket.
+pub use crate::model_catalog::enabled_models_for_user;
 use crate::{config::secure_write, model::AppState};
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -490,6 +491,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verified_device_router_filters_and_enforces_personal_model_rules() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().to_owned(), 17863, "fixture-local".into()).unwrap();
+        let model = "gpt-6.1-sol";
+        let source = serde_json::from_value(json!({
+            "id":"fixture","name":"Fixture","kind":"api","base_url":"http://127.0.0.1:1","enabled":true,
+            "priority":1,"proxy":{"mode":"direct"},"models":[model],"secret":{"api_key":"fixture"}
+        })).unwrap();
+        state.sources.write().await.push(crate::model::SourceRuntime::new(source));
+
+        let device = crate::management::dispatch(&state, "remote.preview",
+            json!({"id":"peer-a","name":"Mac A","host":"gw.test","config":""}))
+            .await.unwrap();
+        let key = device["key"].as_str().unwrap();
+        let app = verified_device_router(state.clone());
+        let request = |path: &str, body: Option<Value>| {
+            let mut request = axum::http::Request::builder()
+                .uri(path)
+                .method(if body.is_some() { "POST" } else { "GET" })
+                .header("host", "gw.test:17863")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+                .unwrap();
+            request.extensions_mut().insert(RemoteIngress { peer_id: "peer-a".into() });
+            app.clone().oneshot(request)
+        };
+        async fn json_body(response: Response) -> Value {
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+        }
+
+        let unbound_models = json_body(request("/omp/v1/models", None).await.unwrap()).await;
+        let unbound_revision = json_body(request("/omp/v1/budgets/revision", None).await.unwrap()).await;
+        let config = serde_json::from_value(json!({
+            "users":[{"id":"alice","name":"Alice","enabled":true,"model_rules":[
+                {"model":model,"enabled":false},
+                {"model":crate::images::MODEL,"enabled":false}
+            ]}],
+            "peer_users":{"peer-a":"alice"}
+        })).unwrap();
+        state.users.sync(config).unwrap();
+
+        assert_eq!(unbound_models["data"][0]["id"], model);
+        for (path, field) in [("/v1/models", "models"), ("/omp/v1/models", "data"), ("/chat/v1/models", "data")] {
+            let response = request(path, None).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(json_body(response).await[field], json!([]), "{path}");
+        }
+        for (path, payload) in [
+            ("/v1/responses", Some(json!({"model":model,"input":"hello"}))),
+            ("/omp/v1/responses/compact", Some(json!({"model":model,"input":[]}))),
+            ("/chat/v1/chat/completions", Some(json!({"model":model,"messages":[{"role":"user","content":"hello"}]}))),
+            ("/v1/images/generations", Some(json!({"model":crate::images::MODEL,"prompt":"fixture"}))),
+            ("/omp/v1/capabilities?model=gpt-6.1-sol", None),
+        ] {
+            let response = request(path, payload).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(json_body(response).await["error"]["code"], "model_not_enabled_for_client", "{path}");
+        }
+
+        let personal_revision = json_body(request("/omp/v1/budgets/revision", None).await.unwrap()).await;
+        assert_ne!(personal_revision, unbound_revision);
+        state.users.sync(Default::default()).unwrap();
+        assert_eq!(json_body(request("/omp/v1/budgets/revision", None).await.unwrap()).await, unbound_revision);
+        assert_eq!(json_body(request("/omp/v1/models", None).await.unwrap()).await, unbound_models);
+    }
+
+    #[tokio::test]
     async fn verified_device_router_enforces_user_limits_and_records_usage() {
         use axum::routing::post;
         use http_body_util::BodyExt;
@@ -594,6 +667,7 @@ mod tests {
                         daily_usd: Some(0.01),
                         ..Default::default()
                     },
+                    model_rules: Vec::new(),
                 }],
                 peer_users: std::collections::HashMap::from([("peer-a".into(), "user-alice".into())]),
             })
@@ -706,6 +780,7 @@ mod tests {
                     enabled: false,
                     expires_at: None,
                     limits: Default::default(),
+                    model_rules: Vec::new(),
                 }],
                 peer_users: std::collections::HashMap::from([("peer-a".into(), "user-alice".into())]),
             })

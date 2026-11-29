@@ -165,6 +165,41 @@ final class GatewayIntegrationFiles {
         envelope["scope"] = "user"
         envelope["user"] = userInfo
         envelope["fetched_at"] = fetchedAt.timeIntervalSince1970
+        if let runtime = snapshot.visibleRuntime, case .object = runtime {
+            envelope["snapshot"] = Self.projectRuntime(runtime)
+        }
         try write(envelope, to: Self.cmuxFile)
+    }
+
+    private static func projectRuntime(_ runtime: JSONValue) -> [String: Any] {
+        var snapshot = scalars(runtime, strings: ["mode", "fixed_source_id"], numbers: ["inflight"], flags: ["running"])
+        snapshot["sources"] = runtime["sources"].array.compactMap { source -> [String: Any]? in
+            guard source["id"].string != nil, source["name"].string != nil else { return nil }
+            var row = scalars(source, strings: ["id", "name", "kind", "health"],
+                              numbers: ["priority", "active_requests", "cooldown_until"], flags: ["enabled", "show_in_cmux"])
+            if case .object = source["quota"] {
+                var quota = scalars(source["quota"], numbers: ["fetched_at"], flags: ["stale"])
+                quota["windows"] = source["quota"]["windows"].array.compactMap { window -> [String: Any]? in
+                    guard let name = window["name"].string, ["primary", "secondary"].contains(name) else { return nil }
+                    return scalars(window, strings: ["name"], numbers: ["used_percent", "reset_at", "window_seconds", "ref_cost"])
+                }
+                row["quota"] = quota
+            }
+            for (key, metric) in [
+                ("balance", scalars(source["balance"], strings: ["status", "currency", "scope"], numbers: ["amount", "checked_at", "updated_at", "unknown_spend_requests"], flags: ["stale", "estimated"])),
+                ("credits", scalars(source["credits"], numbers: ["available_count", "fetched_at"], flags: ["stale"])),
+                ("admission", scalars(source["admission"], numbers: ["remaining_percent", "active_conversations", "account_active_conversations", "capacity_active_conversations", "max_active_conversations"], flags: ["capacity_available", "accepting_new_conversations"]))
+            ] where !metric.isEmpty { row[key] = metric }
+            return row
+        }
+        return snapshot
+    }
+
+    private static func scalars(_ value: JSONValue, strings: [String] = [], numbers: [String] = [], flags: [String] = []) -> [String: Any] {
+        var fields: [String: Any] = [:]
+        for key in strings { fields[key] = value[key].string }
+        for key in numbers { fields[key] = value[key].number }
+        for key in flags { fields[key] = value[key].bool }
+        return fields
     }
 }

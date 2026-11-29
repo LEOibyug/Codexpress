@@ -12,8 +12,12 @@ pub(crate) struct OmpIngress {
 }
 
 async fn visible_models(state: &Arc<AppState>) -> anyhow::Result<Vec<Value>> {
-    let mut models = crate::model_catalog::load(state, crate::model_policy::ClientKind::Omp).await?.models();
-    if crate::images::discoverable_for(state, crate::model_policy::ClientKind::Omp).await {
+    visible_models_for_user(state, None).await
+}
+
+async fn visible_models_for_user(state: &Arc<AppState>, user_id: Option<&str>) -> anyhow::Result<Vec<Value>> {
+    let mut models = crate::model_catalog::load_for_user(state, crate::model_policy::ClientKind::Omp, user_id).await?.models();
+    if crate::images::discoverable_for_user(state, crate::model_policy::ClientKind::Omp, user_id).await {
         models.push(json!({"id":crate::images::MODEL,"name":"GPT Image 2","kind":"image",
             "input":["text","image"],"output":["image"],"owned_by":"openai","auto_compact_token_limit":null}));
     }
@@ -34,10 +38,22 @@ pub(crate) async fn binding(state: &Arc<AppState>, enable: bool) -> anyhow::Resu
 }
 
 pub(crate) async fn budgets_revision(state: &Arc<AppState>) -> Value {
+    budgets_revision_for_user(state, None).await
+}
+
+pub(crate) async fn budgets_revision_for_user(state: &Arc<AppState>, user_id: Option<&str>) -> Value {
     let _sync = state.routing_sync.lock().await;
     let mut catalog = state.model_metadata.write().await;
     catalog.refresh(&state.state_dir);
-    json!({"revision": format!("{}:{}", &*state.model_compaction_revision.read().await, catalog.revision)})
+    let base = format!("{}:{}", *state.model_compaction_revision.read().await, catalog.revision);
+    let user_rev = user_id
+        .map(|uid| state.users.model_rules_revision(uid))
+        .unwrap_or_default();
+    if user_rev.is_empty() {
+        json!({"revision": base})
+    } else {
+        json!({"revision": format!("{base}:{user_rev}")})
+    }
 }
 
 pub(crate) fn local_router() -> Router<Arc<AppState>> {
@@ -55,8 +71,9 @@ pub(crate) fn inference_router() -> Router<Arc<AppState>> {
         }))
         .route("/omp/v1/codex/responses/compact", post(forward))
         .route("/omp/v1/models", get(models))
-        .route("/omp/v1/budgets/revision", get(|State(state): State<Arc<AppState>>| async move {
-            Json(budgets_revision(&state).await)
+        .route("/omp/v1/budgets/revision", get(|State(state): State<Arc<AppState>>, request: Request| async move {
+            let user_id = crate::remote::public_user(request.extensions()).map(|u| u.user_id.as_str());
+            Json(budgets_revision_for_user(&state, user_id).await)
         }))
         .route("/omp/v1/remote-check", get(|| async { Json(json!({"service":"codexpress","mode":"omp","version":1})) }))
         .route("/omp/v1/capabilities", get(capabilities))
@@ -80,8 +97,9 @@ async fn forward(State(state): State<Arc<AppState>>, mut request: Request) -> Re
     crate::relay::forward(State(state), request).await
 }
 
-async fn models(State(state): State<Arc<AppState>>) -> Response {
-    match visible_models(&state).await {
+async fn models(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let user_id = crate::remote::public_user(request.extensions()).map(|u| u.user_id.as_str());
+    match visible_models_for_user(&state, user_id).await {
         Ok(models) => Json(json!({"object":"list","data":models})).into_response(),
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "无法读取来源模型目录").into_response(),
     }
@@ -123,7 +141,8 @@ async fn capabilities(State(state): State<Arc<AppState>>, Query(query): Query<Ca
         // No source is selected yet; upstream support for V2 is not universal.
         return Json(json!({"websocket":false,"remote_compaction_v2":null})).into_response();
     };
-    if let Some(problem) = crate::model_catalog::check_client(&state, model, crate::model_policy::ClientKind::Omp).await { return problem; }
+    let user_id = crate::remote::public_user(request.extensions()).map(|u| u.user_id.as_str());
+    if let Some(problem) = crate::model_catalog::check_client_for_user(&state, model, crate::model_policy::ClientKind::Omp, user_id).await { return problem; }
     let namespace = request.extensions().get::<crate::chatbot::ChatbotIngress>().map(|i|i.namespace.as_str()).unwrap_or("");
     let identity = session_identity(namespace, request.headers(), query.session_id.as_deref());
     let session = identity.map(|id| format!("omp:{namespace}:thread:{id}"));

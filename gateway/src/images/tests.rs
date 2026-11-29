@@ -154,6 +154,7 @@ async fn edits_accept_sdk_multipart_over_two_megabytes_and_send_inline_codex_jso
             enabled: true,
             expires_at: None,
             limits: Default::default(),
+            model_rules: Vec::new(),
         }],
         peer_users: std::collections::HashMap::from([("device-a".into(), "user-img".into())]),
     }).unwrap();

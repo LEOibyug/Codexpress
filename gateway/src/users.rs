@@ -9,8 +9,9 @@ use bytes::Bytes;
 use http_body::Frame;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     pin::Pin,
     sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
@@ -79,6 +80,62 @@ impl UserLimits {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserModelRule {
+    pub model: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clients: Option<Vec<crate::model_policy::ClientKind>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_token_limit: Option<i64>,
+}
+
+impl UserModelRule {
+    pub(crate) fn allows_client(&self, client: crate::model_policy::ClientKind) -> bool {
+        self.enabled && self.clients.as_ref().is_none_or(|allowed| allowed.contains(&client))
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.model.is_empty()
+            || self.model.len() > 256
+            || self.model.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            anyhow::bail!("模型标识无效");
+        }
+        if let Some(clients) = &self.clients {
+            let mut seen = HashSet::new();
+            if clients.iter().any(|client| !seen.insert(*client)) {
+                anyhow::bail!("模型接入端不能重复");
+            }
+        }
+        if self
+            .context_window
+            .is_some_and(|v| !(2..=1_000_000_000).contains(&v))
+        {
+            anyhow::bail!("用户最大输入须为 2 至 1000000000 Token");
+        }
+        if self
+            .auto_compact_token_limit
+            .is_some_and(|v| !(1..=1_000_000_000).contains(&v))
+        {
+            anyhow::bail!("用户自动压缩阈值须为正整数");
+        }
+        if let (Some(limit), Some(window)) = (self.auto_compact_token_limit, self.context_window) {
+            if limit > window {
+                anyhow::bail!("模型 {} 的自动压缩阈值不能超过用户最大输入", self.model);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct UserRecord {
     pub id: String,
@@ -88,6 +145,8 @@ pub struct UserRecord {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub limits: UserLimits,
+    #[serde(default)]
+    pub model_rules: Vec<UserModelRule>,
 }
 
 impl UserRecord {
@@ -101,6 +160,16 @@ impl UserRecord {
             anyhow::bail!("用户名称无效");
         }
         self.limits.validate()?;
+        if self.model_rules.len() > 200 {
+            anyhow::bail!("单用户最多配置 200 条模型覆盖规则");
+        }
+        let mut seen_models = HashSet::new();
+        for rule in &self.model_rules {
+            if !seen_models.insert(&rule.model) {
+                anyhow::bail!("用户模型规则包含重复的模型标识");
+            }
+            rule.validate()?;
+        }
         Ok(())
     }
 }
@@ -489,6 +558,42 @@ impl UserControl {
         })
     }
 
+    pub fn model_rules(&self, user_id: &str) -> anyhow::Result<Vec<UserModelRule>> {
+        let inner = self.inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("用户状态不可用"))?;
+        let user = inner.users.get(user_id).ok_or_else(|| anyhow::anyhow!("用户不存在"))?;
+        Ok(user.model_rules.clone())
+    }
+
+    pub fn model_allowed_for_client(
+        &self,
+        user_id: &str,
+        model: &str,
+        client: crate::model_policy::ClientKind,
+    ) -> bool {
+        self.inner.lock().is_ok_and(|inner| {
+            inner.users.get(user_id).is_some_and(|user| {
+                user.model_rules.iter().find(|rule| rule.model == model)
+                    .is_none_or(|rule| rule.allows_client(client))
+            })
+        })
+    }
+
+    pub fn model_rules_revision(&self, user_id: &str) -> String {
+        let mut rules = self.model_rules(user_id).unwrap_or_default();
+        if rules.is_empty() {
+            return String::new();
+        }
+        rules.sort_unstable_by(|a, b| a.model.cmp(&b.model));
+        let mut hash = Sha256::new();
+        hash.update(b"codexpress-user-model-rules-v1");
+        hash.update(
+            serde_json::to_vec(&rules).expect("serialize user model rules"),
+        );
+        format!("{:x}", hash.finalize())
+    }
+
     pub fn check_access(&self, user_id: &str, now: u64) -> Result<(), QuotaRejection> {
         let inner = self.inner.lock().map_err(|_| QuotaRejection {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -767,6 +872,7 @@ mod tests {
             enabled: true,
             expires_at: None,
             limits,
+            model_rules: Vec::new(),
         }
     }
 
@@ -933,5 +1039,53 @@ mod tests {
             control.admit(&store, "alice", now).err().unwrap().code,
             "user_disabled"
         );
+    }
+
+    #[test]
+    fn user_model_rules_validate_bounds_and_client_visibility() {
+        let bad_compact = UserModelRule {
+            model: "gpt-6.1-sol".into(),
+            enabled: true,
+            clients: None,
+            context_window: Some(100_000),
+            auto_compact_token_limit: Some(100_001),
+        };
+        assert!(bad_compact.validate().is_err());
+
+        let exact_equal = UserModelRule {
+            model: "gpt-6.1-sol".into(),
+            enabled: true,
+            clients: Some(vec![crate::model_policy::ClientKind::Omp]),
+            context_window: Some(100_000),
+            auto_compact_token_limit: Some(100_000),
+        };
+        assert!(exact_equal.validate().is_ok());
+
+        let control = UserControl::default();
+        let mut user = test_user("alice", UserLimits::default());
+        user.model_rules = vec![
+            exact_equal,
+            UserModelRule {
+                model: "gpt-6.2-sol".into(),
+                enabled: false,
+                clients: None,
+                context_window: None,
+                auto_compact_token_limit: None,
+            },
+        ];
+        control
+            .sync(UserSyncConfig {
+                timezone_offset_minutes: 480,
+                users: vec![user],
+                peer_users: HashMap::new(),
+            })
+            .unwrap();
+
+        assert!(control.model_allowed_for_client("alice", "gpt-6.1-sol", crate::model_policy::ClientKind::Omp));
+        assert!(!control.model_allowed_for_client("alice", "gpt-6.1-sol", crate::model_policy::ClientKind::Codex));
+        assert!(!control.model_allowed_for_client("alice", "gpt-6.2-sol", crate::model_policy::ClientKind::Omp));
+        assert!(control.model_allowed_for_client("alice", "unruled-model", crate::model_policy::ClientKind::Codex));
+        assert!(!control.model_rules_revision("alice").is_empty());
+        assert!(control.model_rules_revision("unknown").is_empty());
     }
 }

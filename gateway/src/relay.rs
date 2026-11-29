@@ -676,8 +676,9 @@ async fn forward_once(
         }
     };
     let client_kind = crate::model_catalog::client(&parts);
+    let user_id = crate::remote::public_user(&parts.extensions).map(|u| u.user_id.clone());
     if discovery {
-        return match crate::model_catalog::load(&state, client_kind).await.and_then(|catalog| catalog.codex()) {
+        return match crate::model_catalog::load_for_user(&state, client_kind, user_id.as_deref()).await.and_then(|catalog| catalog.codex()) {
             Ok(catalog) => axum::Json(catalog).into_response(),
             Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "无法获取来源模型列表，请先在来源页刷新或手动填写"),
         };
@@ -714,7 +715,7 @@ async fn forward_once(
     {
         return crate::images::native::handle(state, parsed, parts).await;
     }
-    if let Some(problem) = crate::model_catalog::check_client(&state, parsed["model"].as_str().unwrap_or(""), client_kind).await {
+    if let Some(problem) = crate::model_catalog::check_client_for_user(&state, parsed["model"].as_str().unwrap_or(""), client_kind, user_id.as_deref()).await {
         return problem;
     }
     let route_epoch = loop {
@@ -1639,7 +1640,7 @@ async fn forward_once(
                 opaque_state
             );
             let submission = state.routing_sync.lock().await;
-            if let Some(problem) = crate::model_catalog::check_client(&state, model, client_kind).await {
+            if let Some(problem) = crate::model_catalog::check_client_for_user(&state, model, client_kind, user_id.as_deref()).await {
                 return problem;
             }
             let current_revision = state.routing_revision.load(Ordering::Acquire);

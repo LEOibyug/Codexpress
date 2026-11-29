@@ -310,8 +310,9 @@ pub(crate) fn device_router() -> Router<Arc<AppState>> {
 async fn remote_check() -> Json<Value> {
     Json(json!({"service":"codexpress","mode":"chatbot","version":1}))
 }
-pub(crate) async fn models(State(state): State<Arc<AppState>>) -> Response {
-    match crate::model_catalog::load(&state, crate::model_policy::ClientKind::Chatbot).await {
+pub(crate) async fn models(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let user_id = crate::remote::public_user(request.extensions()).map(|u| u.user_id.as_str());
+    match crate::model_catalog::load_for_user(&state, crate::model_policy::ClientKind::Chatbot, user_id).await {
         Ok(catalog) => Json(json!({"object":"list","data":catalog.models()})).into_response(),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "无法获取来源模型列表，请先在来源页刷新或手动填写", None),
     }

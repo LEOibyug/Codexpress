@@ -126,7 +126,18 @@ impl ImageAccess {
 }
 
 pub(crate) async fn discoverable_for(state: &Arc<AppState>, client: crate::model_policy::ClientKind) -> bool {
+    discoverable_for_user(state, client, None).await
+}
+
+pub(crate) async fn discoverable_for_user(
+    state: &Arc<AppState>,
+    client: crate::model_policy::ClientKind,
+    user_id: Option<&str>,
+) -> bool {
     if !state.images.settings().is_ok_and(|settings| settings.enabled) { return false; }
+    if user_id.is_some_and(|uid| !state.users.model_allowed_for_client(uid, MODEL, client)) {
+        return false;
+    }
     let _sync = state.routing_sync.lock().await;
     let policies = state.model_policies.read().await;
     if !crate::model_policy::client_allowed(&policies, MODEL, client) { return false; }
@@ -277,8 +288,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), crate::maintenance::http))
         .layer(middleware::from_fn_with_state(state, gate))
 }
-async fn models(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let data = if discoverable_for(&state, crate::model_policy::ClientKind::Images).await {
+async fn models(State(state): State<Arc<AppState>>, request: Request) -> Json<Value> {
+    let user_id = crate::remote::public_user(request.extensions()).map(|u| u.user_id.as_str());
+    let data = if discoverable_for_user(&state, crate::model_policy::ClientKind::Images, user_id).await {
         vec![json!({"id":MODEL,"object":"model","owned_by":"openai"})]
     } else { Vec::new() };
     Json(json!({"object":"list","data":data}))
@@ -451,12 +463,13 @@ async fn execute(
     native_stream: Option<bool>,
 ) -> Response {
     let client_kind = if native_stream.is_some() { crate::model_catalog::client(&parts) } else { crate::model_policy::ClientKind::Images };
+    let user_id = crate::remote::public_user(&parts.extensions).map(|u| u.user_id.as_str());
     let ingress = if native_stream.is_some() {
         crate::usage::Ingress::from_extensions(&parts.extensions)
     } else {
         crate::usage::Ingress::Image
     };
-    if let Some(problem) = crate::model_catalog::check_client(&state, MODEL, client_kind).await { return problem; }
+    if let Some(problem) = crate::model_catalog::check_client_for_user(&state, MODEL, client_kind, user_id).await { return problem; }
     if !state.images.settings().is_ok_and(|settings| settings.enabled) {
         return error(StatusCode::SERVICE_UNAVAILABLE, "图片生成功能已关闭");
     }
@@ -569,7 +582,7 @@ async fn execute(
         let (submission, mut lease) = loop {
             state.quota_recovery.wait_idle().await;
             let submission = state.routing_sync.lock().await;
-            if let Some(problem) = crate::model_catalog::check_client(&state, MODEL, client_kind).await { return problem; }
+            if let Some(problem) = crate::model_catalog::check_client_for_user(&state, MODEL, client_kind, user_id).await { return problem; }
             let settings = match state.images.settings() {
                 Ok(settings) if settings.enabled => settings,
                 _ => return error(StatusCode::SERVICE_UNAVAILABLE, "图片生成功能已关闭"),
