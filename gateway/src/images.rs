@@ -17,7 +17,7 @@ use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -37,6 +37,7 @@ pub const MODEL: &str = "gpt-image-2";
 struct TestTarget(String);
 const REQUEST_LIMIT: usize = 64 * 1024 * 1024;
 const RESPONSE_LIMIT: usize = 128 * 1024 * 1024;
+const ERROR_PROBE_LIMIT: usize = 64 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 struct Settings {
     enabled: bool,
@@ -245,6 +246,22 @@ pub async fn resume(state: &Arc<AppState>) -> Result<()> {
 fn error(status: StatusCode, message: &str) -> Response {
     chatbot::error(status, message, None)
 }
+
+/// Public representation of the official image moderation rejection.
+pub fn moderation_error(status: StatusCode, body: &Value) -> Option<Response> {
+    let upstream = &body["error"];
+    (status == StatusCode::BAD_REQUEST
+        && upstream["code"] == "moderation_blocked"
+        && upstream["type"] == "image_generation_user_error")
+        .then(|| {
+            (status, Json(json!({"error": {
+                "type": "image_generation_user_error",
+                "code": "moderation_blocked",
+                "message": "官方绘图请求被内容安全审核拦截。"
+            }}))).into_response()
+        })
+}
+
 async fn gate(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
     let s = match state.images.settings() {
         Ok(s) => s,
@@ -387,7 +404,7 @@ impl Attempt {
             source,
             &state.gateway_key,
             ingress,
-        peer.is_some() && !state.retains_remote_errors(),
+            peer.is_some() && !state.retains_remote_errors(),
         );
         Self {
             state,
@@ -396,42 +413,47 @@ impl Attempt {
             diagnostic,
         }
     }
-    async fn collect_error(&mut self, upstream: &mut reqwest::Response) -> Vec<u8> {
+    async fn collect_error(&mut self, upstream: &mut reqwest::Response) -> Option<Value> {
+        let probe = upstream.status() == StatusCode::BAD_REQUEST;
         let mut prefix = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut received = 0u64;
-        loop {
+        let complete = loop {
             if upstream.content_length() == Some(received) {
-                self.diagnostic.complete();
-                break;
+                break true;
             }
-            if self.diagnostic.full() {
-                break;
+            if self.diagnostic.full() && (!probe || prefix.len() == ERROR_PROBE_LIMIT) {
+                break false;
             }
             match tokio::time::timeout_at(deadline, upstream.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
                     received = received.saturating_add(chunk.len() as u64);
                     self.diagnostic.chunk(&chunk);
-                    let take = chunk.len().min(65536usize.saturating_sub(prefix.len()));
-                    prefix.extend_from_slice(&chunk[..take]);
+                    if probe {
+                        let take = chunk.len().min(ERROR_PROBE_LIMIT - prefix.len());
+                        prefix.extend_from_slice(&chunk[..take]);
+                    }
                 }
-                Ok(Ok(None)) => {
-                    self.diagnostic.complete();
-                    break;
-                }
+                Ok(Ok(None)) => break true,
                 Ok(Err(_)) => {
                     self.diagnostic
                         .transport("body_transport", "上游错误响应传输中断");
-                    break;
+                    break false;
                 }
                 Err(_) => {
                     self.diagnostic
                         .transport("body_timeout", "上游错误响应尚未完整返回");
-                    break;
+                    break false;
                 }
             }
+        };
+        if complete {
+            self.diagnostic.complete();
         }
-        prefix
+        if probe && complete && received == prefix.len() as u64 {
+            return serde_json::from_slice(&prefix).ok();
+        }
+        None
     }
     fn finish(&mut self, status: &str) {
         if let Some(mut record) = self.record.take() {
@@ -552,6 +574,7 @@ async fn execute(
             continue;
         };
         headers.insert(header::AUTHORIZATION, auth);
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
         headers.insert("version", HeaderValue::from_static(crate::official::CODEX_CLIENT_VERSION));
         headers.insert(
@@ -643,16 +666,17 @@ async fn execute(
             .diagnostic
             .response(status.as_u16(), upstream.headers());
         let _ = state.usage.diagnostic(&attempt.diagnostic, false);
-        if status.as_u16() == 429 {
-            attempt.collect_error(&mut upstream).await;
-            attempt.finish("failed");
-            // Image limits must not change chat routing or its quota snapshot.
-            rate_limited_accounts.insert(source.identity());
-            continue;
-        }
         if !status.is_success() {
-            attempt.collect_error(&mut upstream).await;
+            let feedback = attempt.collect_error(&mut upstream).await;
             attempt.finish("failed");
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                // Image limits must not change chat routing or its quota snapshot.
+                rate_limited_accounts.insert(source.identity());
+                continue;
+            }
+            if let Some(response) = feedback.as_ref().and_then(|body| moderation_error(status, body)) {
+                return response;
+            }
             return error(
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 match status.as_u16() {
@@ -771,7 +795,6 @@ async fn execute(
         )
     }
 }
-use axum::response::IntoResponse;
 
 #[cfg(test)]
 #[path = "images/tests.rs"]

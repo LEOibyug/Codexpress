@@ -571,6 +571,48 @@ async fn official_priority_selection_rate_limit_fallback_and_capacity_reservatio
 use axum::response::IntoResponse;
 
 #[tokio::test]
+async fn official_image_moderation_is_reported_to_local_clients_and_omp() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let upstream_calls = calls.clone();
+    let provider = Router::new().route("/codex/images/generations", post(move || {
+        let calls = upstream_calls.clone();
+        async move {
+            calls.fetch_add(1, Ordering::Relaxed);
+            (StatusCode::BAD_REQUEST, [("x-private-upstream", "secret")], Json(json!({
+                "error": {
+                    "type":"image_generation_user_error", "code":"moderation_blocked", "param":null,
+                    "message":"Request rejected by the safety system. PRIVATE-OAUTH",
+                    "details":{"upstream_token":"PRIVATE-OAUTH"}
+                }
+            })))
+        }
+    }));
+    let (_dir, state, key, port, task) = setup(provider).await;
+    let remote_key = public_key(&state).await;
+    let local = images::router(state.clone()).oneshot(request(
+        port, &key, "/v1/images/generations", Some(json!({"prompt":"fixture"})),
+    )).await.unwrap();
+    let omp = crate::remote::verified_device_router(state.clone()).oneshot(public_request(
+        &remote_key, "/omp/v1/codex/responses", json!({
+            "model":"text-model", "stream":true,
+            "input":[{"role":"user","content":[{"type":"input_text","text":"fixture"}]}],
+            "tools":[{"type":"image_generation","action":"generate","output_format":"png"}],
+            "tool_choice":{"type":"image_generation"}
+        }),
+    )).await.unwrap();
+    for response in [local, omp] {
+        assert_eq!(response.status(), 400);
+        assert!(!response.headers().contains_key("x-private-upstream"));
+        assert_eq!(output(response).await, json!({"error":{
+            "type":"image_generation_user_error", "code":"moderation_blocked",
+            "message":"官方绘图请求被内容安全审核拦截。"
+        }}));
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    task.abort();
+}
+
+#[tokio::test]
 async fn image_error_feedback_is_saved_without_oauth_or_request_content() {
     let (_dir,state,key,port,task)=setup(Router::new().route("/codex/images/generations",post(||async {
         (StatusCode::BAD_REQUEST,Json(json!({"error":{"message":"invalid request","code":"invalid_image","details":{"reason":"unsupported size","access_token":"PRIVATE-OAUTH"}}})))
