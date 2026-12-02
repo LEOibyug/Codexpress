@@ -506,11 +506,14 @@ async fn official_priority_selection_rate_limit_fallback_and_capacity_reservatio
     let limited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = calls.clone();
     let limit = limited.clone();
+    let revoke_fallback = Arc::new(std::sync::Mutex::new(None::<Arc<AppState>>));
+    let revoke = revoke_fallback.clone();
     let (_dir, state, key, port, task) = setup(Router::new().route(
         "/codex/images/generations",
         post(move |request: Request| {
             let seen = seen.clone();
             let limit = limit.clone();
+            let revoke = revoke.clone();
             async move {
                 let account = request.headers()["chatgpt-account-id"]
                     .to_str()
@@ -518,6 +521,11 @@ async fn official_priority_selection_rate_limit_fallback_and_capacity_reservatio
                     .to_owned();
                 seen.lock().unwrap().push(account.clone());
                 if account == "fast" && limit.load(Ordering::Relaxed) {
+                    let state = revoke.lock().unwrap().take();
+                    if let Some(state) = state {
+                        let _guard = state.routing_sync.lock().await;
+                        state.settings.write().await.client_source_ids = serde_json::from_value(json!({"images":["fast"]})).unwrap();
+                    }
                     return StatusCode::TOO_MANY_REQUESTS.into_response();
                 }
                 Json(json!({"created":1,"data":[{"b64_json":STANDARD.encode(PNG)}]}))
@@ -549,6 +557,16 @@ async fn official_priority_selection_rate_limit_fallback_and_capacity_reservatio
     let start = calls.lock().unwrap().len();
     assert_eq!(run().await.unwrap().status(), 200);
     assert_eq!(&calls.lock().unwrap()[start..], ["fast", "account-fixture"]);
+    // A restriction saved after submission applies to the 429 fallback as well.
+    *revoke_fallback.lock().unwrap() = Some(state.clone());
+    let start = calls.lock().unwrap().len();
+    assert_eq!(run().await.unwrap().status(), 429);
+    assert_eq!(&calls.lock().unwrap()[start..], ["fast"]);
+    state.images.settings.lock().unwrap().source_id = Some("official".into());
+    assert_eq!(run().await.unwrap().status(), 503);
+    assert_eq!(calls.lock().unwrap().len(), start + 1);
+    state.images.settings.lock().unwrap().source_id = None;
+    state.settings.write().await.client_source_ids = Default::default();
     state.sources.write().await[1].source.enabled = false;
     state.sources.write().await[0].quota =
         json!({"windows":[{"name":"primary","used_percent":95}]});
@@ -848,6 +866,14 @@ async fn native_images_share_validation_switch_selection_and_isolated_rate_limit
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
     *state.model_policies.write().await = Arc::from([]);
+    state.settings.write().await.client_source_ids = serde_json::from_value(json!({"omp":[]})).unwrap();
+    let blocked = router.clone().oneshot(request(port, &key, "/omp/v1/responses", Some(body.clone()))).await.unwrap();
+    assert_eq!(blocked.status(), 503);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let entries = crate::model_catalog::enabled_models_for_user(&state, None).await.unwrap();
+    let image = entries.iter().find(|entry| entry["id"] == images::MODEL).unwrap();
+    assert_eq!(image["allowed_clients"], json!(["images"]));
+    state.settings.write().await.client_source_ids = serde_json::from_value(json!({"images":[]})).unwrap();
     let limited = router.clone().oneshot(request(port, &key, "/omp/v1/responses", Some(body.clone()))).await.unwrap();
     assert_eq!(limited.status(), 429);
     assert_eq!(calls.load(Ordering::Relaxed), 1);

@@ -13,6 +13,7 @@ use axum::{
 };
 use codexpress_gateway::{
     model::{AppState, ProxyPolicy, Source, SourceRuntime},
+    model_policy::ClientKind,
     relay, routing, transport,
 };
 use serde_json::{json, Value};
@@ -1050,7 +1051,7 @@ async fn unknown_response_id_probes_other_candidates_only_after_explicit_not_fou
                 .await
                 .insert("thread:hinted-thread".into(), "first".into());
             let key = codexpress_gateway::affinity::key("thread:hinted-thread", "m");
-            let mut lease = routing::reserve_for_model(&state, &original, Some(&key), false, "m")
+            let mut lease = routing::reserve_for_model(&state, ClientKind::Codex, &original, Some(&key), false, "m")
                 .await
                 .unwrap();
             lease.commit().unwrap();
@@ -1481,7 +1482,7 @@ async fn cooling_unbound_origin_waits_and_resumes_raw_context(mode: &str, previo
             .to_owned()
     } else {
         let key = codexpress_gateway::affinity::key("thread:unbound-origin-thread", "m");
-        let mut lease = routing::reserve_for_model(&state, &original, Some(&key), false, "m")
+        let mut lease = routing::reserve_for_model(&state, ClientKind::Codex, &original, Some(&key), false, "m")
             .await
             .unwrap();
         lease.commit().unwrap();

@@ -249,6 +249,8 @@ pub struct RoutingSettings {
     pub mode: String,
     pub fixed_source_id: Option<String>,
     #[serde(default)]
+    pub client_source_ids: Arc<crate::model_policy::ClientSourceIds>,
+    #[serde(default)]
     pub load_balance: bool,
     #[serde(default = "default_low_quota")]
     pub official_low_quota_percent: u8,
@@ -352,6 +354,7 @@ impl AppState {
                 strict_priority: true,
                 mode: "auto".into(),
                 fixed_source_id: None,
+                client_source_ids: Default::default(),
                 load_balance: false,
                 official_low_quota_percent: 10,
                 auto_reset_weekly_accounts: Vec::new(),
@@ -362,7 +365,7 @@ impl AppState {
             }),
             quota_recovery: Default::default(),
             model_compaction: RwLock::new(Arc::from([])),
-            model_compaction_revision: RwLock::new(crate::model_catalog::configuration_revision(&[], &[], &[], "auto", None)),
+            model_compaction_revision: RwLock::new(crate::model_catalog::configuration_revision(&[], &[], &[], "auto", None, &Default::default())),
             model_metadata: RwLock::new(crate::model_catalog::MetadataCache::open(&state_dir)),
             model_policies: RwLock::new(Arc::from([])),
             role_capabilities: crate::relay::RoleCapabilities::open(

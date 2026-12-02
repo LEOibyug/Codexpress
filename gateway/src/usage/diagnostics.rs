@@ -9,6 +9,7 @@ use std::io::Read;
 
 pub const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const STORAGE_LIMIT: i64 = 128 * 1024 * 1024;
+const DEFAULT_PAGE_BYTES: usize = 65536;
 const HIDDEN: &str = "[已隐藏]";
 const COLUMNS: &str = "attempt,request_id,source_id,source_name,model,started_at,status,input_tokens,output_tokens,cached_input_tokens,complete,latency_ms,metadata";
 
@@ -637,6 +638,59 @@ fn prune(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn saved_body(body: Option<Vec<u8>>) -> Result<String> {
+    let Some(body) = body else { return Ok(String::new()) };
+    let (bytes, truncated) = bounded_read(zstd::stream::read::Decoder::new(body.as_slice())?)?;
+    if truncated {
+        bail!("诊断正文超过读取限制");
+    }
+    String::from_utf8(bytes).context("诊断正文编码无效")
+}
+
+fn body_page(text: &str, offset: u64, limit: usize) -> Option<(&str, Option<usize>)> {
+    let start = usize::try_from(offset).ok()?;
+    let rest = text.get(start..)?;
+    let mut end = text.len().min(start.saturating_add(limit));
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // A one-byte page still returns one complete character and always advances.
+    if end == start && !rest.is_empty() {
+        end += rest.chars().next()?.len_utf8();
+    }
+    Some((&text[start..end], (end < text.len()).then_some(end)))
+}
+
+impl super::UsageStore {
+    /// Read only retained failure text, checking the entire body before slicing it.
+    /// An invalid offset into a saved body returns None; an absent body returns an empty page.
+    pub fn error_body(&self, id: &str, offset: u64, allow: impl FnOnce(&str) -> bool) -> Result<Option<Value>> {
+        let row = {
+            let data = self.data.lock().map_err(|_| anyhow::anyhow!("用量数据库不可用"))?;
+            prune(&data.connection)?;
+            let legacy = id.strip_prefix("legacy:").and_then(|n| n.parse::<i64>().ok());
+            data.connection.query_row(
+                "SELECT d.body, json_extract(d.metadata,'$.body_truncated'), json_extract(d.metadata,'$.body_evicted')
+                 FROM diagnostics d WHERE d.attempt_id=?1 AND EXISTS (
+                     SELECT 1 FROM usage u WHERE u.status='failed' AND (json_extract(u.metadata,'$.attempt_id')=?1
+                     OR (u.attempt=?2 AND NULLIF(json_extract(u.metadata,'$.attempt_id'),'') IS NULL)))",
+                params![id, legacy], |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, Option<bool>>(1)?, r.get::<_, Option<bool>>(2)?)),
+            ).optional()?
+        };
+        let (body, truncated, evicted) = row.unwrap_or_default();
+        let text = saved_body(body)?;
+        let (page, next) = if text.is_empty() {
+            ("", None)
+        } else {
+            anyhow::ensure!(allow(&text), "诊断正文包含受保护的凭据");
+            let Some(page) = body_page(&text, offset, DEFAULT_PAGE_BYTES) else { return Ok(None) };
+            page
+        };
+        Ok(Some(json!({"body_text":page,"body_next_offset":next,
+            "body_truncated":truncated.unwrap_or(false),"body_evicted":evicted.unwrap_or(false)})))
+    }
+}
+
 pub(super) fn detail(data: &StoreData, payload: &Value) -> Result<Value> {
     let id = payload["attempt_id"]
         .as_str()
@@ -655,7 +709,7 @@ pub(super) fn detail(data: &StoreData, payload: &Value) -> Result<Value> {
                 .context("正文分块大小无效")
         })
         .transpose()?
-        .unwrap_or(65536);
+        .unwrap_or(DEFAULT_PAGE_BYTES as u64);
     let saved = data.connection.query_row(&format!("SELECT {COLUMNS},{} FROM usage u WHERE json_extract(metadata,'$.attempt_id')=?1 OR ('legacy:'||attempt)=?1 LIMIT 1", summary::INGRESS_COLUMN), [id], stored_record).optional()?;
     let active = data.active.get(id).map(|(record, started)| {
         let mut value = serde_json::to_value(record).expect("record");
@@ -690,34 +744,10 @@ pub(super) fn detail(data: &StoreData, payload: &Value) -> Result<Value> {
         .optional()?;
     let diagnostic = if let Some((metadata, body)) = diagnostic {
         let mut value: Value = serde_json::from_str(&metadata)?;
-        let text = if let Some(body) = body {
-            let (bytes, truncated) =
-                bounded_read(zstd::stream::read::Decoder::new(body.as_slice())?)?;
-            if truncated {
-                bail!("诊断正文超过读取限制");
-            }
-            String::from_utf8(bytes).context("诊断正文编码无效")?
-        } else {
-            String::new()
-        };
-        let start = usize::try_from(offset).context("正文偏移无效")?;
-        if start > text.len() || !text.is_char_boundary(start) {
-            bail!("正文偏移无效");
-        }
-        let mut end = text.len().min(start.saturating_add(limit as usize));
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        // A one-byte page still returns one complete character and always advances.
-        if end == start && start < text.len() {
-            end += text[start..].chars().next().expect("nonempty").len_utf8();
-        }
-        value["body_text"] = json!(&text[start..end]);
-        value["body_next_offset"] = if end < text.len() {
-            json!(end)
-        } else {
-            Value::Null
-        };
+        let text = saved_body(body)?;
+        let (page, next) = body_page(&text, offset, limit as usize).context("正文偏移无效")?;
+        value["body_text"] = json!(page);
+        value["body_next_offset"] = json!(next);
         value
     } else {
         Value::Null

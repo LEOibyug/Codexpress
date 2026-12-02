@@ -1,6 +1,7 @@
 use codexpress_gateway::{
     affinity, management,
     model::{AppState, Source, SourceRuntime},
+    model_policy::ClientKind,
     routing,
 };
 use serde_json::json;
@@ -39,18 +40,18 @@ async fn priority_is_strict_by_default_and_balancing_only_changes_new_unbound_se
     for index in 0..10 {
         let child = affinity::key(&format!("child-{index}"), "m");
         assert_eq!(
-            routing::candidates_with_session(&state, "m", None, Some(&child)).await[0].id,
+            routing::candidates_with_session(&state, ClientKind::Codex, "m", None, Some(&child)).await[0].id,
             first.id
         );
     }
     state.settings.write().await.load_balance = true;
     let child = affinity::key("balanced-child", "m");
     assert_eq!(
-        routing::candidates_with_session(&state, "m", None, Some(&child)).await[0].id,
+        routing::candidates_with_session(&state, ClientKind::Codex, "m", None, Some(&child)).await[0].id,
         second.id
     );
     assert_eq!(
-        routing::candidates_with_session(&state, "m", None, Some(&parent)).await[0].id,
+        routing::candidates_with_session(&state, ClientKind::Codex, "m", None, Some(&parent)).await[0].id,
         first.id
     );
     state
@@ -59,7 +60,7 @@ async fn priority_is_strict_by_default_and_balancing_only_changes_new_unbound_se
         .await
         .insert("parent-response".into(), first.id.clone());
     assert_eq!(
-        routing::candidates_with_session(&state, "m", Some("parent-response"), Some(&child)).await
+        routing::candidates_with_session(&state, ClientKind::Codex, "m", Some("parent-response"), Some(&child)).await
             [0]
         .id,
         first.id
@@ -69,7 +70,7 @@ async fn priority_is_strict_by_default_and_balancing_only_changes_new_unbound_se
         settings.mode = "fixed".into();
         settings.fixed_source_id = Some(first.id.clone());
     }
-    let candidates = routing::candidates_with_session(&state, "m", None, Some(&child)).await;
+    let candidates = routing::candidates_with_session(&state, ClientKind::Codex, "m", None, Some(&child)).await;
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].id, first.id);
     {
@@ -78,7 +79,7 @@ async fn priority_is_strict_by_default_and_balancing_only_changes_new_unbound_se
         settings.load_balance = false;
     }
     assert_eq!(
-        routing::candidates_with_session(&state, "m", None, Some(&child)).await[0].id,
+        routing::candidates_with_session(&state, ClientKind::Codex, "m", None, Some(&child)).await[0].id,
         first.id
     );
     // Strict priority still falls back when the preferred source cannot admit.
@@ -86,7 +87,7 @@ async fn priority_is_strict_by_default_and_balancing_only_changes_new_unbound_se
         .source
         .max_active_conversations = Some(1);
     assert_eq!(
-        routing::candidates_with_session(&state, "m", None, Some(&child)).await[0].id,
+        routing::candidates_with_session(&state, ClientKind::Codex, "m", None, Some(&child)).await[0].id,
         second.id
     );
     drop(lease);
@@ -130,7 +131,7 @@ async fn low_quota_keeps_existing_conversation_and_reserves_only_one_new_convers
     assert!(routing::reserve(&state, &official, Some(&first), true)
         .await
         .is_none());
-    let candidates = routing::candidates_with_session(&state, "model", None, Some(&first)).await;
+    let candidates = routing::candidates_with_session(&state, ClientKind::Codex, "model", None, Some(&first)).await;
     assert_eq!(
         candidates.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
         vec!["api"]
@@ -142,12 +143,13 @@ async fn low_quota_keeps_existing_conversation_and_reserves_only_one_new_convers
     drop(migrated);
     quota(&state, 0.0).await;
     assert_eq!(
-        routing::candidates_with_session(&state, "model", None, Some(&first)).await[0].id,
+        routing::candidates_with_session(&state, ClientKind::Codex, "model", None, Some(&first)).await[0].id,
         "api"
     );
     assert_eq!(
         routing::candidates_with_session(
             &state,
+            ClientKind::Codex,
             "model",
             None,
             Some(&affinity::key("new-thread", "model"))
@@ -206,12 +208,13 @@ async fn affinity_survives_restart_is_model_scoped_and_ignores_changed_credentia
         SourceRuntime::new(api.clone()),
     ];
     assert_eq!(
-        routing::candidates_with_session(&restored, "model-a", None, Some(&key)).await[0].id,
+        routing::candidates_with_session(&restored, ClientKind::Codex, "model-a", None, Some(&key)).await[0].id,
         "api"
     );
     assert_eq!(
         routing::candidates_with_session(
             &restored,
+            ClientKind::Codex,
             "model-b",
             None,
             Some(&affinity::key("PRIVATE-THREAD-IDENTIFIER", "model-b"))
@@ -222,7 +225,7 @@ async fn affinity_survives_restart_is_model_scoped_and_ignores_changed_credentia
     );
     restored.sources.write().await[1].source.secret = json!({"api_key":"rotated"});
     assert_eq!(
-        routing::candidates_with_session(&restored, "model-a", None, Some(&key)).await[0].id,
+        routing::candidates_with_session(&restored, ClientKind::Codex, "model-a", None, Some(&key)).await[0].id,
         "official"
     );
     for entry in std::fs::read_dir(dir.path()).unwrap() {
@@ -278,20 +281,20 @@ async fn idle_return_requires_recovered_quota_and_failed_attempt_keeps_confirmed
     ];
     assert_eq!(restored.affinity.active_count(&api), 0);
     assert_eq!(
-        routing::candidates_with_session(&restored, "m", None, Some(&key)).await[0].id,
+        routing::candidates_with_session(&restored, ClientKind::Codex, "m", None, Some(&key)).await[0].id,
         "api"
     );
     // Unknown/zero quota must never reclaim an API conversation.
-    assert!(routing::reserve_idle_return(&restored, "m", &key)
+    assert!(routing::reserve_idle_return(&restored, ClientKind::Codex, "m", &key)
         .await
         .is_none());
     quota(&restored, 100.0).await;
-    assert!(routing::reserve_idle_return(&restored, "m", &key)
+    assert!(routing::reserve_idle_return(&restored, ClientKind::Codex, "m", &key)
         .await
         .is_none());
     quota(&restored, 20.0).await;
     restored.settings.write().await.mode = "fixed".into();
-    assert!(routing::reserve_idle_return(&restored, "m", &key)
+    assert!(routing::reserve_idle_return(&restored, ClientKind::Codex, "m", &key)
         .await
         .is_none());
     restored.settings.write().await.mode = "auto".into();
@@ -300,12 +303,12 @@ async fn idle_return_requires_recovered_quota_and_failed_attempt_keeps_confirmed
     let active = routing::reserve(&restored, &official, Some("other-active-thread"), false)
         .await
         .unwrap();
-    assert!(routing::reserve_idle_return(&restored, "m", &key)
+    assert!(routing::reserve_idle_return(&restored, ClientKind::Codex, "m", &key)
         .await
         .is_none());
     drop(active);
     quota(&restored, 20.0).await;
-    let (target, pending) = routing::reserve_idle_return(&restored, "m", &key)
+    let (target, pending) = routing::reserve_idle_return(&restored, ClientKind::Codex, "m", &key)
         .await
         .unwrap();
     assert_eq!(target.id, official.id);
@@ -314,10 +317,10 @@ async fn idle_return_requires_recovered_quota_and_failed_attempt_keeps_confirmed
         .is_none());
     drop(pending);
     assert_eq!(
-        routing::candidates_with_session(&restored, "m", None, Some(&key)).await[0].id,
+        routing::candidates_with_session(&restored, ClientKind::Codex, "m", None, Some(&key)).await[0].id,
         "api"
     );
-    let (_, mut lease) = routing::reserve_idle_return(&restored, "m", &key)
+    let (_, mut lease) = routing::reserve_idle_return(&restored, ClientKind::Codex, "m", &key)
         .await
         .unwrap();
     lease.commit().unwrap();
@@ -376,7 +379,7 @@ async fn idle_return_uses_current_priority_for_both_official_and_api_conversatio
             routing::candidates(&restored, "m", None).await[0].id,
             api.id
         );
-        let (target, lease) = routing::reserve_idle_return(&restored, "m", &key)
+        let (target, lease) = routing::reserve_idle_return(&restored, ClientKind::Codex, "m", &key)
             .await
             .unwrap();
         assert_eq!(target.id, api.id);
@@ -387,7 +390,7 @@ async fn idle_return_uses_current_priority_for_both_official_and_api_conversatio
             .await
             .iter()
             .all(|s| s.id != api.id));
-        let next = routing::reserve_idle_return(&restored, "m", &key).await;
+        let next = routing::reserve_idle_return(&restored, ClientKind::Codex, "m", &key).await;
         if from_official {
             assert!(next.is_none());
         } else {
@@ -396,7 +399,7 @@ async fn idle_return_uses_current_priority_for_both_official_and_api_conversatio
         drop(next);
         restored.sources.write().await[1].source.enabled = true;
         restored.sources.write().await[1].source.priority = 3;
-        let next = routing::reserve_idle_return(&restored, "m", &key).await;
+        let next = routing::reserve_idle_return(&restored, ClientKind::Codex, "m", &key).await;
         if from_official {
             assert!(next.is_none());
         } else {
@@ -405,7 +408,7 @@ async fn idle_return_uses_current_priority_for_both_official_and_api_conversatio
         drop(next);
         restored.sources.write().await[1].source.priority = 0;
         restored.settings.write().await.mode = "fixed".into();
-        assert!(routing::reserve_idle_return(&restored, "m", &key)
+        assert!(routing::reserve_idle_return(&restored, ClientKind::Codex, "m", &key)
             .await
             .is_none());
     }
@@ -415,7 +418,7 @@ async fn idle_return_uses_current_priority_for_both_official_and_api_conversatio
 async fn stale_candidates_cannot_undo_migration_but_model_allowlist_changes_can_migrate() {
     let (_dir, state, official, api) = state().await;
     let key = affinity::key("stale-candidates", "m");
-    let old_candidates = routing::candidates_with_session(&state, "m", None, Some(&key)).await;
+    let old_candidates = routing::candidates_with_session(&state, ClientKind::Codex, "m", None, Some(&key)).await;
     let mut migrated = routing::reserve(&state, &api, Some(&key), false)
         .await
         .unwrap();
@@ -423,18 +426,18 @@ async fn stale_candidates_cannot_undo_migration_but_model_allowlist_changes_can_
     drop(migrated);
     assert_eq!(old_candidates[0].id, official.id);
     assert!(
-        routing::reserve_for_model(&state, &old_candidates[0], Some(&key), false, "m")
+        routing::reserve_for_model(&state, ClientKind::Codex, &old_candidates[0], Some(&key), false, "m")
             .await
             .is_none()
     );
     assert!(
-        routing::reserve_for_model(&state, &api, Some(&key), false, "m")
+        routing::reserve_for_model(&state, ClientKind::Codex, &api, Some(&key), false, "m")
             .await
             .is_some()
     );
     state.sources.write().await[1].source.models = vec!["another-model".into()];
     assert!(
-        routing::reserve_for_model(&state, &official, Some(&key), false, "m")
+        routing::reserve_for_model(&state, ClientKind::Codex, &official, Some(&key), false, "m")
             .await
             .is_some()
     );
@@ -569,7 +572,7 @@ async fn parallel_requests_for_one_conversation_share_one_capacity_slot() {
     }
     assert_eq!(state.affinity.capacity_status(&api), (1, false));
     assert_eq!(
-        routing::candidates_with_session(&state, "m", None, Some(&key))
+        routing::candidates_with_session(&state, ClientKind::Codex, "m", None, Some(&key))
             .await
             .len(),
         1
@@ -592,14 +595,14 @@ async fn anonymous_requests_and_bound_continuations_cannot_bypass_current_limit(
     let anonymous = routing::reserve(&state, &old_snapshot, None, false)
         .await
         .unwrap();
-    assert!(routing::source_is_eligible(&state, &old_snapshot, "m").await);
+    assert!(routing::source_is_eligible(&state, ClientKind::Codex, &old_snapshot, "m").await);
     assert_eq!(routing::candidates(&state, "", None).await.len(), 1);
     assert!(routing::candidates(&state, "m", None).await.is_empty());
     state.sources.write().await[0].source.enabled = false;
-    assert!(!routing::source_is_eligible(&state, &old_snapshot, "m").await);
+    assert!(!routing::source_is_eligible(&state, ClientKind::Codex, &old_snapshot, "m").await);
     state.sources.write().await[0].source.enabled = true;
     state.sources.write().await[0].source.models = vec!["other".into()];
-    assert!(!routing::source_is_eligible(&state, &old_snapshot, "m").await);
+    assert!(!routing::source_is_eligible(&state, ClientKind::Codex, &old_snapshot, "m").await);
     state.sources.write().await[0].source.models.clear();
     assert!(routing::reserve(&state, &old_snapshot, None, false)
         .await
@@ -616,6 +619,7 @@ async fn anonymous_requests_and_bound_continuations_cannot_bypass_current_limit(
         .insert("bound-response".into(), api.id.clone());
     assert!(routing::candidates_with_session(
         &state,
+        ClientKind::Codex,
         "m",
         Some("bound-response"),
         Some("bound-thread")
@@ -671,7 +675,7 @@ async fn expired_affinity_does_not_bypass_capacity_and_full_source_does_not_bloc
         .await
         .is_none());
     assert_eq!(
-        routing::candidates_with_session(&restored, "m", None, Some(&key))
+        routing::candidates_with_session(&restored, ClientKind::Codex, "m", None, Some(&key))
             .await
             .iter()
             .map(|source| source.id.as_str())
@@ -718,15 +722,15 @@ async fn authorized_context_handoff_skips_old_affinity_without_bypassing_admissi
     old.commit().unwrap();
     drop(old);
     assert!(
-        routing::reserve_for_model(&state, &official, Some(&key), false, "m")
+        routing::reserve_for_model(&state, ClientKind::Codex, &official, Some(&key), false, "m")
             .await
             .is_none()
     );
-    let handoff = routing::reserve_context_handoff_for_model(&state, &official, Some(&key), "m")
+    let handoff = routing::reserve_context_handoff_for_model(&state, ClientKind::Codex, &official, Some(&key), "m")
         .await
         .expect("complete rejected context may leave the old sticky route");
     assert!(
-        routing::reserve_context_handoff_for_model(&state, &official, Some("new"), "m")
+        routing::reserve_context_handoff_for_model(&state, ClientKind::Codex, &official, Some("new"), "m")
             .await
             .is_none()
     );
@@ -739,14 +743,14 @@ async fn authorized_context_handoff_skips_old_affinity_without_bypassing_admissi
         .await
         .unwrap();
     assert!(
-        routing::reserve_context_handoff_for_model(&state, &official, Some(&key), "m")
+        routing::reserve_context_handoff_for_model(&state, ClientKind::Codex, &official, Some(&key), "m")
             .await
             .is_none()
     );
     drop(protected);
     state.sources.write().await[0].source.enabled = false;
     assert!(
-        routing::reserve_context_handoff_for_model(&state, &official, Some(&key), "m")
+        routing::reserve_context_handoff_for_model(&state, ClientKind::Codex, &official, Some(&key), "m")
             .await
             .is_none()
     );
@@ -757,7 +761,7 @@ async fn authorized_context_handoff_skips_old_affinity_without_bypassing_admissi
         settings.fixed_source_id = Some(api.id);
     }
     assert!(
-        routing::reserve_context_handoff_for_model(&state, &official, Some(&key), "m")
+        routing::reserve_context_handoff_for_model(&state, ClientKind::Codex, &official, Some(&key), "m")
             .await
             .is_none()
     );

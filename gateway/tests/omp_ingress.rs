@@ -356,6 +356,14 @@ async fn compaction_rejections_are_scoped_to_the_requested_protocol() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let state = AppState::new(dir.path().into(), 17863, "native-secret".into()).unwrap();
     state.sources.write().await.push(SourceRuntime::new(source_fixture::api_source("protocol", "API", &base, "protocol-key")));
+    // Both URLs reach the same fixture. A different source ID or credential
+    // must not be selected even by an alias or the read-only prediction.
+    let mut other = source_fixture::api_source("other", "Other", &base, "other-key");
+    other.priority = -1;
+    state.sources.write().await.push(SourceRuntime::new(other));
+    state.settings.write().await.client_source_ids = serde_json::from_value(json!({
+        "omp":["protocol"], "codex":[], "chatbot":[]
+    })).unwrap();
     let key = state.chatbot.key().unwrap()["key"].as_str().unwrap().to_owned();
     let identity = state.sources.read().await[0].source.identity();
     let router = chatbot::router(state.clone());
@@ -375,6 +383,7 @@ async fn compaction_rejections_are_scoped_to_the_requested_protocol() {
             .header("host", "127.0.0.1:17865").header("authorization", format!("Bearer {key}"))
             .body(Body::empty()).unwrap()).await.unwrap();
         let capability: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(capability["source_id"], "protocol");
         assert_eq!(capability["remote_compaction_v2"], supported);
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1, "known V2 rejection must not reach upstream again");
@@ -402,6 +411,13 @@ async fn compaction_rejections_are_scoped_to_the_requested_protocol() {
         assert_eq!(capability["remote_compaction_v2"], Value::Null);
     }
     assert_eq!(temporary_calls.load(Ordering::SeqCst), 3);
+    state.settings.write().await.client_source_ids = serde_json::from_value(json!({"omp":[]})).unwrap();
+    let response = router.oneshot(Request::builder().uri("/omp/v1/capabilities?model=m")
+        .header("host", "127.0.0.1:17865").header("authorization", format!("Bearer {key}"))
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let capability: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(capability["source_id"], Value::Null);
     task.abort();
 }
 

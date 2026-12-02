@@ -10,6 +10,7 @@ use self::{
 };
 use crate::{
     model::{AppState, Source},
+    model_policy::ClientKind,
     routing, transport,
     usage::content_units,
 };
@@ -60,13 +61,14 @@ fn recovery_timeout(retry_after: u64) -> Response<Body> {
     response
 }
 
-async fn quota_unavailable(state: &Arc<AppState>, model: &str, saw_quota: bool) -> Option<Response<Body>> {
+async fn quota_unavailable(state: &Arc<AppState>, client: ClientKind, model: &str, saw_quota: bool) -> Option<Response<Body>> {
     let settings = state.settings.read().await.clone();
     let policies = state.model_policies.read().await;
     let sources = state.sources.read().await;
     let matching = sources.iter().filter(|runtime| {
         let source = &runtime.source;
         source.enabled
+            && settings.client_source_ids.allows(client, &source.id)
             && crate::model_policy::source_allowed(&policies, model, &source.id)
             && (model.is_empty() || source.models.is_empty() || source.models.iter().any(|m| m == model))
             && (settings.mode != "fixed" || settings.fixed_source_id.as_ref() == Some(&source.id))
@@ -732,7 +734,7 @@ async fn forward_once(
         Some(manual) => manual,
         None => ManualRequest {
             trial: if !discovery && !native_compaction && parts.uri.path() == "/v1/responses" {
-                routing::manual::claim(&state, parsed["model"].as_str().unwrap_or("")).await
+                routing::manual::claim(&state, client_kind, parsed["model"].as_str().unwrap_or("")).await
             } else {
                 None
             },
@@ -744,6 +746,7 @@ async fn forward_once(
             Some(trial) => {
                 routing::manual::source_for_trial(
                     &state,
+                    client_kind,
                     trial,
                     parsed["model"].as_str().unwrap_or(""),
                 )
@@ -889,7 +892,7 @@ async fn forward_once(
         if let Some(key) = affinity_key.as_deref() {
             let has_state = binding.is_some() || opaque_state;
             if !has_state || state.settings.read().await.degraded_context_fallback {
-                if let Some(route) = routing::reserve_idle_return(&state, model, key).await {
+                if let Some(route) = routing::reserve_idle_return(&state, client_kind, model, key).await {
                     let prepared = if has_state {
                         // A missing cache chain must leave the working route in
                         // place, rather than submit an incomplete conversation.
@@ -956,7 +959,12 @@ async fn forward_once(
     // has safely rebuilt its context, that old target must not lock it there.
     let migrated_source = if previously_rebuilt && !degraded {
         let runtimes = state.sources.read().await;
-        let all: Vec<_> = runtimes.iter().map(|r| r.source.clone()).collect();
+        // Keep the original owner as a hard constraint for unchanged upstream
+        // state. A portable turn can leave an affinity its outlet no longer allows.
+        let needs_origin = binding.is_some() || opaque_state || origin.is_some();
+        let all: Vec<_> = runtimes.iter()
+            .filter(|r| needs_origin || route_settings.client_source_ids.allows(client_kind, &r.source.id))
+            .map(|r| r.source.clone()).collect();
         stored_key
             .as_deref()
             .and_then(|key| state.affinity.preferred(key, &all))
@@ -979,7 +987,7 @@ async fn forward_once(
     let mut sources = if let Some((source, _)) = &prepared_route {
         let mut candidates = vec![source.clone()];
         candidates.extend(
-            routing::candidates_with_session(&state, model, None, affinity_key.as_deref())
+            routing::candidates_with_session(&state, client_kind, model, None, affinity_key.as_deref())
                 .await
                 .into_iter()
                 .filter(|candidate| candidate.id != source.id),
@@ -989,7 +997,7 @@ async fn forward_once(
         // A scoped legacy-provider credential explicitly confirms the original
         // account/key. It can carry old opaque state only to that exact identity.
         let all =
-            routing::candidates_with_session(&state, model, None, affinity_key.as_deref()).await;
+            routing::candidates_with_session(&state, client_kind, model, None, affinity_key.as_deref()).await;
         all.into_iter()
             .filter(|source| {
                 migrated_source.as_ref().is_some_and(|id| id == &source.id)
@@ -999,7 +1007,7 @@ async fn forward_once(
             })
             .collect()
     } else if let Some(migrated) = &migrated_source {
-        routing::candidates_with_session(&state, model, None, affinity_key.as_deref())
+        routing::candidates_with_session(&state, client_kind, model, None, affinity_key.as_deref())
             .await
             .into_iter()
             .filter(|source| source.id == *migrated)
@@ -1007,6 +1015,7 @@ async fn forward_once(
     } else {
         routing::candidates_with_session(
             &state,
+            client_kind,
             model,
             routing_binding.as_deref(),
             affinity_key.as_deref(),
@@ -1018,7 +1027,7 @@ async fn forward_once(
         // not proof of ownership. Probe it first, then at most four alternatives
         // only if each previous candidate explicitly rejects the unchanged ID.
         let alternatives =
-            routing::candidates_with_session(&state, model, None, affinity_key.as_deref()).await;
+            routing::candidates_with_session(&state, client_kind, model, None, affinity_key.as_deref()).await;
         for alternative in alternatives {
             if !sources.iter().any(|source| source.id == alternative.id) {
                 sources.push(alternative);
@@ -1049,7 +1058,7 @@ async fn forward_once(
         });
     }
     if priority_probe {
-        let priority = routing::priority::candidates(&state, model, affinity_key.as_deref()).await;
+        let priority = routing::priority::candidates(&state, client_kind, model, affinity_key.as_deref()).await;
         if !saw_quota || (binding.is_none() && origin.is_none()) {
             sources = priority;
         } else if let Some(recovered) = priority.into_iter().find(&retry_quota) {
@@ -1086,7 +1095,7 @@ async fn forward_once(
     if sources.is_empty() {
         let settings = state.settings.read().await.clone();
         let diagnostics =
-            routing::rejection_diagnostics(&state, model, affinity_key.as_deref()).await;
+            routing::rejection_diagnostics(&state, client_kind, model, affinity_key.as_deref()).await;
         eprintln!(
             "routing_candidates_empty unix={} rebuilt={} bound={} opaque={} fallback={} cache={} sources={}",
             crate::model::now(),
@@ -1100,7 +1109,7 @@ async fn forward_once(
         let mut restore_error = None;
         if !degraded && !discovery && (binding.is_some() || opaque_state || saw_quota && origin.is_some()) {
             let eligible =
-                routing::candidates_with_session(&state, model, None, affinity_key.as_deref())
+                routing::candidates_with_session(&state, client_kind, model, None, affinity_key.as_deref())
                     .await.iter().any(|source| !request_retries.exhausted(source, retry_limit));
             if eligible && settings.degraded_context_fallback {
                 match portable_request(&state, &parts, &parsed, affinity_key.as_deref()).await {
@@ -1147,6 +1156,7 @@ async fn forward_once(
                     });
                 match routing::wait_for_recovery(
                     &state,
+                    client_kind,
                     model,
                     routing_binding.as_deref(),
                     affinity_key.as_deref(),
@@ -1175,7 +1185,7 @@ async fn forward_once(
         if let Some(response) = restore_error.filter(|_| !saw_quota) {
             return *response;
         }
-        if let Some(response) = quota_unavailable(&state, model, saw_quota).await {
+        if let Some(response) = quota_unavailable(&state, client_kind, model, saw_quota).await {
             return response;
         }
         return error(
@@ -1245,7 +1255,7 @@ async fn forward_once(
             continue;
         }
         let mut route_lease = if manual_candidate || priority_probe {
-            match routing::manual::reserve(&state, &candidate, affinity_key.as_deref(), model).await
+            match routing::manual::reserve(&state, client_kind, &candidate, affinity_key.as_deref(), model).await
             {
                 Some(lease) => Some(lease),
                 None => {
@@ -1266,7 +1276,7 @@ async fn forward_once(
             let (_, lease) = prepared_route.take().expect("matched route lease");
             // Reconstruction may await disk work. Honor source removal, model
             // changes, quota updates and fixed-mode changes before submission.
-            if !routing::source_is_eligible(&state, &candidate, model).await {
+            if !routing::source_is_eligible(&state, client_kind, &candidate, model).await {
                 drop(lease);
                 continue;
             }
@@ -1283,6 +1293,7 @@ async fn forward_once(
             {
                 routing::reserve_context_handoff_for_model(
                     &state,
+                    client_kind,
                     &candidate,
                     affinity_key.as_deref(),
                     model,
@@ -1291,6 +1302,7 @@ async fn forward_once(
             } else {
                 routing::reserve_for_model(
                     &state,
+                    client_kind,
                     &candidate,
                     affinity_key.as_deref(),
                     binding.is_some() || origin.is_some(),
@@ -1383,15 +1395,15 @@ async fn forward_once(
             attempt_number += 1;
             let eligible = if manual_candidate {
                 match &manual.trial {
-                    Some(trial) => routing::manual::source_for_trial(&state, trial, model)
+                    Some(trial) => routing::manual::source_for_trial(&state, client_kind, trial, model)
                         .await
                         .is_some(),
                     None => false,
                 }
             } else if priority_probe {
-                routing::priority::eligible(&state, &source, model).await
+                routing::priority::eligible(&state, client_kind, &source, model).await
             } else {
-                routing::source_is_eligible(&state, &source, model).await
+                routing::source_is_eligible(&state, client_kind, &source, model).await
             };
             let current_revision = state.routing_revision.load(Ordering::Acquire);
             if current_revision != selected_revision {
@@ -1653,6 +1665,9 @@ async fn forward_once(
                 let retry = Request::from_parts(parts, Body::from(bytes));
                 return Box::pin(forward_once(state, retry, rebuild, replans + 1)).await;
             }
+            if !state.settings.read().await.client_source_ids.allows(client_kind, &source.id) {
+                break;
+            }
             let Some(ticket) = state.quota_recovery.try_admit().filter(|epoch| *epoch == route_epoch) else {
                 drop(submission);
                 drop(route_lease.take());
@@ -1759,6 +1774,7 @@ async fn forward_once(
                         && state.settings.read().await.degraded_context_fallback
                         && !routing::candidates_with_session(
                             &state,
+                            client_kind,
                             model,
                             None,
                             affinity_key.as_deref(),
@@ -1955,6 +1971,7 @@ async fn forward_once(
                             && state.settings.read().await.degraded_context_fallback
                             && !routing::candidates_with_session(
                                 &state,
+                                client_kind,
                                 model,
                                 None,
                                 affinity_key.as_deref(),
@@ -2166,12 +2183,12 @@ async fn forward_once(
                     || retries::transient_status(status.as_u16()) || stream_transient)
                 && state.settings.read().await.degraded_context_fallback
                 && if priority_probe {
-                    !routing::priority::candidates(&state, model, affinity_key.as_deref())
+                    !routing::priority::candidates(&state, client_kind, model, affinity_key.as_deref())
                         .await
                         .iter()
                         .all(|s| request_retries.exhausted(s, retry_limit))
                 } else {
-                    !routing::candidates_with_session(&state, model, None, affinity_key.as_deref())
+                    !routing::candidates_with_session(&state, client_kind, model, None, affinity_key.as_deref())
                         .await
                         .iter()
                         .all(|s| request_retries.exhausted(s, retry_limit))
@@ -2400,7 +2417,7 @@ async fn forward_once(
         }
     }
     if saw_quota {
-        return quota_unavailable(&state, model, true).await.expect("quota failure response");
+        return quota_unavailable(&state, client_kind, model, true).await.expect("quota failure response");
     }
     last_error.unwrap_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "所有来源暂时不可用"))
 }

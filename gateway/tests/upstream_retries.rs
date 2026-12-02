@@ -192,6 +192,11 @@ async fn role_repairs_and_chatbot_ingress_do_not_consume_the_network_retry_budge
             }
         }))).await;
         let (_directory, state) = state(&[base], 3, 0).await;
+        state.settings.write().await.client_source_ids = serde_json::from_value(if chat {
+            json!({"chatbot":["s0"],"codex":[]})
+        } else {
+            json!({"chatbot":[],"codex":["s0"]})
+        }).unwrap();
         let mut req = request(r#"{"model":"m","input":[{"role":"system","content":"policy"}]}"#);
         let app = if chat {
             let key = management::dispatch(&state, "chatbot.key", json!({}))

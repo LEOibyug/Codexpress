@@ -151,7 +151,7 @@ async fn capabilities(State(state): State<Arc<AppState>>, Query(query): Query<Ca
     let identity = session_identity(namespace, request.headers(), query.session_id.as_deref());
     let session = identity.map(|id| format!("omp:{namespace}:thread:{id}"));
     let affinity = session.as_ref().map(|session|crate::affinity::key(session, model));
-    let sources = crate::routing::candidates_with_session(&state, model, None, affinity.as_deref()).await;
+    let sources = crate::routing::candidates_with_session(&state, crate::model_policy::ClientKind::Omp, model, None, affinity.as_deref()).await;
     let source = sources.first(); // Already ordered by model policy, load and session affinity.
     let public = request.extensions().get::<crate::remote::PublicDevice>().is_some();
     let mut result = json!({"source_id":source.map(|s|&s.id),"websocket":false,"remote_compaction_v2":source.and_then(|s| compaction_capability(s, public))});
