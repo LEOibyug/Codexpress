@@ -16,6 +16,7 @@ struct RoutingView: View {
                     mode: Binding(get: { model.routingMode }, set: { model.changeRouting(mode: $0, fixed: preferredFixedSourceID) }),
                     fixedSource: Binding(get: { model.fixedSourceID ?? "" }, set: { model.changeRouting(mode: "fixed", fixed: $0) }),
                     loadBalance: Binding(get: { model.settings.loadBalanceEnabled }, set: { model.changeLoadBalance($0) }),
+                    sourceCooldown: Binding(get: { model.settings.usesSourceCooldown }, set: { model.changeSourceCooldown($0) }),
                     quotaThreshold: Binding(get: { model.settings.lowQuotaPercent }, set: { model.changeLowQuotaThreshold($0) }),
                     attempts: Binding(get: { model.settings.upstreamAttemptLimit }, set: { model.changeUpstreamRetry(attempts: $0, delaySeconds: model.settings.upstreamRetryDelay) }),
                     retryDelay: Binding(get: { model.settings.upstreamRetryDelay }, set: { model.changeUpstreamRetry(attempts: model.settings.upstreamAttemptLimit, delaySeconds: $0) }),
@@ -34,6 +35,7 @@ struct RoutingSettingsCards<Option: Identifiable>: View where Option.ID == Strin
     @Binding var mode: String
     @Binding var fixedSource: String
     @Binding var loadBalance: Bool
+    @Binding var sourceCooldown: Bool
     @Binding var quotaThreshold: Int
     @Binding var attempts: Int
     @Binding var retryDelay: Int
@@ -77,6 +79,10 @@ struct RoutingSettingsCards<Option: Identifiable>: View where Option.ID == Strin
             }
         }
         SettingsCard("上游重试", symbol: "arrow.clockwise") {
+            SettingRow(title: "来源自动冷却", subtitle: "关闭会立即解除临时故障的冷却。当前请求仍按原规则重试或换源，额度和认证限制不变。") {
+                Toggle("来源自动冷却", isOn: $sourceCooldown).labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+            Divider()
             SettingRow(title: "最多尝试次数（含首次）") {
                 Stepper(value: $attempts, in: 1...10) {
                     Text("\(attempts) 次").monospacedDigit().frame(width: 62, alignment: .trailing)

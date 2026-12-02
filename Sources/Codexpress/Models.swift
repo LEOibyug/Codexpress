@@ -190,6 +190,7 @@ struct AppSettings: Codable, Sendable {
     var legacyProviderOrigins: [LegacyProviderOrigin]? = nil
     var degradedContextFallback: Bool? = nil
     var loadBalance: Bool? = nil
+    var sourceCooldownEnabled: Bool? = nil
     var idleReturnMinutes: Int? = nil
     var conversationStickyMinutes: Int? = nil
     var upstreamAttempts: Int? = nil
@@ -214,6 +215,7 @@ struct AppSettings: Codable, Sendable {
     }
 
     var loadBalanceEnabled: Bool { loadBalance ?? false }
+    var usesSourceCooldown: Bool { sourceCooldownEnabled ?? true }
     var idleReturnDelay: Int { conversationStickyMinutes ?? 5 }
     var upstreamAttemptLimit: Int { min(max(upstreamAttempts ?? 3, 1), 10) }
     var upstreamRetryDelay: Int { min(max(upstreamRetryDelaySeconds ?? 3, 0), 300) }

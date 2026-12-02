@@ -37,6 +37,12 @@ async fn mark_failure_reason(
     retry_after: Option<u64>,
     attempted: Option<&Source>,
 ) {
+    // Serialize with sync so an in-flight failure can't reinstall a timer
+    // after the same publication has cleared it. Retry accounting is request-local.
+    let _sync = state.routing_sync.lock().await;
+    if status != 401 && !state.settings.read().await.source_cooldown_enabled {
+        return;
+    }
     if let Some(runtime) = state.sources.write().await.iter_mut().find(|r| {
         r.source.id == source_id && attempted.is_none_or(|source| same_target(&r.source, source))
     }) {

@@ -757,7 +757,8 @@ import ServiceManagement
         let enrolled = settings.weeklyResetAccountIDs
         let historySettings = settings.historyCacheSettings
         do {
-            let response = try await client.call("sync", .object(["sources": .array(values), "mode": .string(settings.mode), "fixed_source_id": settings.fixed_source_id.map(JSONValue.string) ?? .null, "official_low_quota_percent":.number(Double(settings.lowQuotaPercent)), "auto_reset_weekly_accounts":.array(enrolled.map(JSONValue.string)), "degraded_context_fallback":.bool(settings.degradedContextFallback ?? true), "load_balance":.bool(settings.loadBalanceEnabled), "idle_return_minutes":.number(Double(settings.idleReturnDelay)), "upstream_attempts":.number(Double(settings.upstreamAttemptLimit)), "upstream_retry_delay_seconds":.number(Double(settings.upstreamRetryDelay)), "model_compaction":try JSONValue.from(settings.modelCompaction ?? []), "model_policies":try JSONValue.from(settings.modelPolicies ?? [])]))
+            let response = try await client.call("sync", .object(["sources": .array(values), "mode": .string(settings.mode), "fixed_source_id": settings.fixed_source_id.map(JSONValue.string) ?? .null, "official_low_quota_percent":.number(Double(settings.lowQuotaPercent)), "auto_reset_weekly_accounts":.array(enrolled.map(JSONValue.string)), "degraded_context_fallback":.bool(settings.degradedContextFallback ?? true), "load_balance":.bool(settings.loadBalanceEnabled),
+                "source_cooldown_enabled": .bool(settings.usesSourceCooldown), "idle_return_minutes":.number(Double(settings.idleReturnDelay)), "upstream_attempts":.number(Double(settings.upstreamAttemptLimit)), "upstream_retry_delay_seconds":.number(Double(settings.upstreamRetryDelay)), "model_compaction":try JSONValue.from(settings.modelCompaction ?? []), "model_policies":try JSONValue.from(settings.modelPolicies ?? [])]))
             try await mergeCredentials(response)
             if syncHistory || lastSyncedHistoryCache != historySettings {
                 historyStatus = try await client.call("history.configure", historyPayload(historySettings))
@@ -1068,6 +1069,9 @@ import ServiceManagement
     }
     func changeLoadBalance(_ enabled: Bool) {
         updateSettingsImmediately { $0.loadBalance = enabled }
+    }
+    func changeSourceCooldown(_ enabled: Bool) {
+        updateSettingsImmediately { $0.sourceCooldownEnabled = enabled }
     }
     func changeIdleReturnDelay(_ minutes: Int) {
         updateSettingsImmediately { next in

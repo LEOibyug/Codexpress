@@ -15,7 +15,7 @@ struct SyncRequest {
 }
 
 impl SyncRequest {
-    fn parse(payload: &Value) -> Result<Self> {
+    fn parse(payload: &Value, current_cooldown_enabled: bool) -> Result<Self> {
         let sources: Vec<Source> =
             serde_json::from_value(payload.get("sources").cloned().context("缺少来源列表")?)
                 .context("来源配置格式错误")?;
@@ -45,6 +45,11 @@ impl SyncRequest {
             .map(|v| v.as_bool().context("负载均衡须为布尔值"))
             .transpose()?
             .unwrap_or(false);
+        let source_cooldown_enabled = payload
+            .get("source_cooldown_enabled")
+            .map(|v| v.as_bool().context("来源冷却须为布尔值"))
+            .transpose()?
+            .unwrap_or(current_cooldown_enabled);
         let mut auto_reset_weekly_accounts: Vec<String> = payload
             .get("auto_reset_weekly_accounts")
             .map(|v| serde_json::from_value(v.clone()).context("自动使用重置卡须为官方账号列表"))
@@ -123,6 +128,7 @@ impl SyncRequest {
                 mode: mode.into(),
                 fixed_source_id: fixed,
                 load_balance,
+                source_cooldown_enabled,
                 official_low_quota_percent: threshold,
                 auto_reset_weekly_accounts,
                 degraded_context_fallback,
@@ -137,6 +143,7 @@ impl SyncRequest {
 fn prepare_sources(
     sources: Vec<Source>,
     current: &[SourceRuntime],
+    source_cooldown_enabled: bool,
 ) -> (Vec<SourceRuntime>, HashSet<String>) {
     let mut next = Vec::new();
     let mut invalidated = HashSet::new();
@@ -164,6 +171,14 @@ fn prepare_sources(
             {
                 let mut kept = previous.clone();
                 kept.source = source;
+                if !source_cooldown_enabled && kept.cooldown_until.is_some()
+                    && matches!(kept.health.as_str(), "cooldown" | "proxy_error")
+                {
+                    kept.health = "ready".into();
+                    kept.cooldown_until = None;
+                    kept.last_error = None;
+                    kept.health_revision = kept.health_revision.wrapping_add(1);
+                }
                 next.push(kept);
                 continue;
             }
@@ -229,9 +244,9 @@ pub(super) async fn handle(state: &Arc<AppState>, payload: Value) -> Result<Valu
         settings,
         model_compaction,
         model_policies,
-    } = SyncRequest::parse(&payload)?;
+    } = SyncRequest::parse(&payload, state.settings.read().await.source_cooldown_enabled)?;
     let mut current = state.sources.write().await;
-    let (next, invalidated) = prepare_sources(sources, &current);
+    let (next, invalidated) = prepare_sources(sources, &current, settings.source_cooldown_enabled);
     for runtime in &next {
         if runtime.source.secret["api_key"]
             .as_str()
@@ -302,11 +317,11 @@ mod tests {
 
     #[test]
     fn weekly_reset_sync_never_enrolls_accounts_from_the_legacy_switch() {
-        let legacy = SyncRequest::parse(&json!({"sources":[],"auto_reset_weekly_quota":true})).unwrap();
+        let legacy = SyncRequest::parse(&json!({"sources":[],"auto_reset_weekly_quota":true}), true).unwrap();
         assert!(legacy.settings.auto_reset_weekly_accounts.is_empty());
-        let enrolled = SyncRequest::parse(&json!({"sources":[],"auto_reset_weekly_accounts":["account-a","account-a"]})).unwrap();
+        let enrolled = SyncRequest::parse(&json!({"sources":[],"auto_reset_weekly_accounts":["account-a","account-a"]}), true).unwrap();
         assert_eq!(enrolled.settings.auto_reset_weekly_accounts, vec!["account-a"]);
-        assert!(SyncRequest::parse(&json!({"sources":[],"auto_reset_weekly_accounts":true})).is_err());
+        assert!(SyncRequest::parse(&json!({"sources":[],"auto_reset_weekly_accounts":true}), true).is_err());
     }
 
     #[tokio::test]

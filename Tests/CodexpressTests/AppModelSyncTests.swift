@@ -490,6 +490,7 @@ final class AppModelSyncTests: XCTestCase {
             let countBefore = Int(try String(contentsOf: syncCountFile)) ?? 0
 
             model.changeLoadBalance(true)
+            model.changeSourceCooldown(false)
             model.changeLowQuotaThreshold(25)
             model.changeUpstreamRetry(attempts: 6, delaySeconds: 9)
             model.toggle(second)
@@ -509,6 +510,7 @@ final class AppModelSyncTests: XCTestCase {
 
             let persisted = try MetadataStore(directory: directory).load()
             XCTAssertTrue(persisted.loadBalanceEnabled)
+            XCTAssertFalse(persisted.usesSourceCooldown)
             XCTAssertEqual(persisted.lowQuotaPercent, 25)
             XCTAssertEqual(persisted.sources.first(where: { $0.id == "api-2" })?.enabled, false)
 
@@ -526,6 +528,7 @@ final class AppModelSyncTests: XCTestCase {
 
             let applied = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: directory.appendingPathComponent("applied-settings.json")))
             XCTAssertEqual(applied["load_balance"].bool, true)
+            XCTAssertEqual(applied["source_cooldown_enabled"].bool, false)
             XCTAssertEqual(applied["official_low_quota_percent"].number, 25)
             XCTAssertEqual(applied["upstream_attempts"].number, 6)
             XCTAssertEqual(applied["upstream_retry_delay_seconds"].number, 9)

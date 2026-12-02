@@ -17,9 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
-async fn state(urls: &[String], attempts: u8, delay: u64) -> (tempfile::TempDir, Arc<AppState>) {
-    let directory = tempfile::tempdir().unwrap();
-    let state = AppState::new(directory.path().into(), 0, "fixture".into()).unwrap();
+fn configuration(urls: &[String], attempts: u8, delay: u64) -> Value {
     let sources: Vec<_> = urls
         .iter()
         .enumerate()
@@ -32,7 +30,13 @@ async fn state(urls: &[String], attempts: u8, delay: u64) -> (tempfile::TempDir,
             value
         })
         .collect();
-    management::dispatch(&state, "sync", json!({"sources":sources,"upstream_attempts":attempts,"upstream_retry_delay_seconds":delay})).await.unwrap();
+    json!({"sources":sources,"upstream_attempts":attempts,"upstream_retry_delay_seconds":delay})
+}
+
+async fn state(urls: &[String], attempts: u8, delay: u64) -> (tempfile::TempDir, Arc<AppState>) {
+    let directory = tempfile::tempdir().unwrap();
+    let state = AppState::new(directory.path().into(), 0, "fixture".into()).unwrap();
+    management::dispatch(&state, "sync", configuration(urls, attempts, delay)).await.unwrap();
     (directory, state)
 }
 fn request(body: &str) -> Request {
@@ -144,6 +148,67 @@ async fn exhausting_the_configured_budget_falls_back_and_each_source_has_its_own
     assert_eq!(*events.lock().unwrap(), ["a", "a", "a", "b", "b"]);
     a.abort();
     b.abort();
+}
+
+#[tokio::test]
+async fn disabling_source_cooldown_during_a_request_preserves_its_retry_budget_and_fallback() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let pending = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let calls = events.clone();
+    let entered = pending.clone();
+    let resume = release.clone();
+    let (base, task) = server::serve(Router::new().fallback(move |request: Request| {
+        let calls = calls.clone();
+        let entered = entered.clone();
+        let resume = resume.clone();
+        async move {
+            let source = match request.uri().path() {
+                "/a/responses" => "a",
+                "/b/responses" => "b",
+                path => panic!("unexpected upstream route {path}"),
+            };
+            let number = {
+                let mut events = calls.lock().unwrap();
+                events.push(source);
+                events.len()
+            };
+            if number == 4 {
+                entered.notify_one();
+                resume.notified().await;
+            }
+            if source == "a" && number > 8 {
+                axum::Json(json!({"status":"completed","output":[]})).into_response()
+            } else {
+                (StatusCode::SERVICE_UNAVAILABLE, source).into_response()
+            }
+        }
+    })).await;
+    let mut settings = configuration(&[format!("{base}/a"), format!("{base}/b")], 4, 0);
+    // Exercise ordinary admission: a strict priority probe intentionally bypasses cooldown.
+    settings["load_balance"] = json!(true);
+    let directory = tempfile::tempdir().unwrap();
+    let state = AppState::new(directory.path().into(), 0, "fixture".into()).unwrap();
+    management::dispatch(&state, "sync", settings.clone()).await.unwrap();
+    let app = relay::router(state.clone());
+    let sending = tokio::spawn(app.clone().oneshot(request(BODY)));
+    tokio::time::timeout(Duration::from_secs(5), pending.notified()).await.unwrap();
+    settings["source_cooldown_enabled"] = json!(false);
+    management::dispatch(&state, "sync", settings).await.unwrap();
+    release.notify_one();
+
+    let response = sending.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(&to_bytes(response.into_body(), 1024).await.unwrap()[..], b"b");
+    assert_eq!(*events.lock().unwrap(), ["a", "a", "a", "a", "b", "b", "b", "b"]);
+    let status = management::status(&state).await.unwrap();
+    assert!(status["sources"].as_array().unwrap().iter().all(|s| s["health"] == "ready"));
+
+    let response = app.oneshot(request(BODY)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), 10000).await.unwrap();
+    assert_eq!(events.lock().unwrap().last(), Some(&"a"));
+    task.abort();
 }
 
 #[tokio::test]

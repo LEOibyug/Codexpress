@@ -250,11 +250,13 @@ pub struct RoutingSettings {
     pub fixed_source_id: Option<String>,
     #[serde(default)]
     pub load_balance: bool,
+    #[serde(default = "default_enabled")]
+    pub source_cooldown_enabled: bool,
     #[serde(default = "default_low_quota")]
     pub official_low_quota_percent: u8,
     #[serde(default)]
     pub auto_reset_weekly_accounts: Vec<String>,
-    #[serde(default = "default_fallback")]
+    #[serde(default = "default_enabled")]
     pub degraded_context_fallback: bool,
     #[serde(default = "default_idle_return")]
     pub idle_return_minutes: u32,
@@ -283,7 +285,7 @@ fn default_idle_return() -> u32 {
 fn default_strict_priority() -> bool {
     true
 }
-fn default_fallback() -> bool {
+fn default_enabled() -> bool {
     true
 }
 fn default_low_quota() -> u8 {
@@ -353,6 +355,7 @@ impl AppState {
                 mode: "auto".into(),
                 fixed_source_id: None,
                 load_balance: false,
+                source_cooldown_enabled: true,
                 official_low_quota_percent: 10,
                 auto_reset_weekly_accounts: Vec::new(),
                 degraded_context_fallback: true,

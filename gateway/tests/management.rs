@@ -13,10 +13,11 @@ async fn upstream_retry_settings_default_and_invalid_edits_are_transactional() {
         .unwrap();
     assert_eq!(status["upstream_attempts"], 3);
     assert_eq!(status["upstream_retry_delay_seconds"], 3);
+    assert_eq!(status["source_cooldown_enabled"], true);
     management::dispatch(
         &state,
         "sync",
-        json!({"sources":[],"upstream_attempts":1,"upstream_retry_delay_seconds":0}),
+        json!({"sources":[],"upstream_attempts":1,"upstream_retry_delay_seconds":0,"source_cooldown_enabled":false}),
     )
     .await
     .unwrap();
@@ -36,6 +37,7 @@ async fn upstream_retry_settings_default_and_invalid_edits_are_transactional() {
             "upstream_retry_delay_seconds",
             vec![json!(-1), json!(301), json!(0.5), json!("3"), json!(null)],
         ),
+        ("source_cooldown_enabled", vec![json!(1), json!("false"), json!(null)]),
     ] {
         for value in values {
             let mut payload = json!({"sources":[]});
@@ -46,6 +48,7 @@ async fn upstream_retry_settings_default_and_invalid_edits_are_transactional() {
                 .unwrap();
             assert_eq!(status["upstream_attempts"], 1);
             assert_eq!(status["upstream_retry_delay_seconds"], 0);
+            assert_eq!(status["source_cooldown_enabled"], false);
         }
     }
     management::dispatch(
@@ -60,6 +63,8 @@ async fn upstream_retry_settings_default_and_invalid_edits_are_transactional() {
         .unwrap();
     assert_eq!(status["upstream_attempts"], 10);
     assert_eq!(status["upstream_retry_delay_seconds"], 300);
+    // An older client syncing unrelated changes must not undo the operator's choice.
+    assert_eq!(status["source_cooldown_enabled"], false);
 }
 
 #[tokio::test]
@@ -206,6 +211,62 @@ fn official_source(id: &str, account: Option<&str>) -> Value {
         "proxy":{"mode":"explicit","url":"http://127.0.0.1:9"},
         "account_id":account,"secret":{"access_token":"fixture","account_id":account}
     })
+}
+
+#[tokio::test]
+async fn disabling_source_cooldown_releases_timers_but_not_hard_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(dir.path().into(), 0, "fixture".into()).unwrap();
+    let mut sources: Vec<_> = ["http", "proxy", "permanent-proxy", "auth", "quota", "disabled"]
+        .into_iter()
+        .map(|id| json!({
+            "id":id,"name":id,"kind":"api","base_url":"https://example.com/v1",
+            "enabled":id != "disabled","priority":0,"secret":{"api_key":"fixture"},
+            "proxy":{"mode":"explicit","url":"http://127.0.0.1:9"}
+        }))
+        .collect();
+    sources.push(official_source("official", Some("account-a")));
+    let mut payload = json!({"sources":sources,"load_balance":true});
+    management::dispatch(&state, "sync", payload.clone()).await.unwrap();
+    for (id, status) in [("http", 429), ("proxy", 0), ("permanent-proxy", 0), ("auth", 401)] {
+        routing::mark_failure(&state, id, status, None).await;
+    }
+    // A proxy error without a deadline is not temporary.
+    state.sources.write().await[2].cooldown_until = None;
+    let quota = state.sources.read().await[4].source.clone();
+    routing::mark_rejection(&state, &quota, Some("insufficient_quota"), Some(3600)).await;
+    let official = state.sources.read().await[6].source.clone();
+    routing::mark_rejection(&state, &official, Some("usage_limit_reached"), None).await;
+    routing::mark_failure(&state, &official.id, 0, None).await;
+    assert!(routing::candidates(&state, "m", None).await.is_empty());
+
+    payload["source_cooldown_enabled"] = json!(false);
+    management::dispatch(&state, "sync", payload.clone()).await.unwrap();
+    // A later transient result must not overwrite a permanent restriction.
+    routing::mark_failure(&state, "auth", 503, None).await;
+    let status = management::status(&state).await.unwrap();
+    assert_eq!(status["source_cooldown_enabled"], false);
+    for source in &status["sources"].as_array().unwrap()[..2] {
+        assert_eq!(source["health"], "ready");
+        assert!(source["cooldown_until"].is_null());
+        assert!(source["last_error"].is_null());
+    }
+    assert_eq!(status["sources"][2]["health"], "proxy_error");
+    assert_eq!(status["sources"][3]["health"], "auth_required");
+    assert_eq!(status["sources"][4]["health"], "exhausted");
+    assert!(status["sources"][4]["cooldown_until"].is_u64());
+    assert_eq!(status["sources"][6]["health"], "exhausted");
+    let candidates = routing::candidates(&state, "m", None).await;
+    assert_eq!(candidates.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["http", "proxy"]);
+    routing::mark_failure(&state, "http", 401, None).await;
+    assert_eq!(management::status(&state).await.unwrap()["sources"][0]["health"], "auth_required");
+
+    payload["source_cooldown_enabled"] = json!(true);
+    management::dispatch(&state, "sync", payload).await.unwrap();
+    let candidates = routing::candidates(&state, "m", None).await;
+    assert_eq!(candidates.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["proxy"]);
+    routing::mark_failure(&state, "proxy", 429, None).await;
+    assert!(routing::candidates(&state, "m", None).await.is_empty());
 }
 
 #[tokio::test]

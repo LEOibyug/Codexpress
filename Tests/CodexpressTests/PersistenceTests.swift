@@ -6,6 +6,7 @@ final class PersistenceTests: XCTestCase {
         let legacy = Data(#"{"sources":[],"mode":"auto","port":17863,"codexHome":"/temporary/codex"}"#.utf8)
         var settings = try JSONDecoder().decode(AppSettings.self, from: legacy)
         XCTAssertFalse(settings.loadBalanceEnabled)
+        XCTAssertTrue(settings.usesSourceCooldown)
         XCTAssertEqual(settings.idleReturnDelay, 5)
         let prior = Data(#"{"sources":[],"mode":"auto","port":17863,"codexHome":"/temporary/codex","idleReturnMinutes":30}"#.utf8)
         XCTAssertEqual(try JSONDecoder().decode(AppSettings.self, from: prior).idleReturnDelay, 5)
