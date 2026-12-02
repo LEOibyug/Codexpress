@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "codexpress-gateway"
-version = "0.8.50"
+version = "0.8.51"
 dependencies = [
  "anyhow",
  "async-stream",
