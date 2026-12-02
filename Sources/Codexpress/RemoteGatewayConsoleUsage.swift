@@ -17,196 +17,160 @@ struct RemoteConsoleUsageFilter: Equatable {
     }
 }
 
-private struct RemoteUsageLoad: Equatable {
-    let filter: RemoteConsoleUsageFilter
-    let fetchedAt: Date?
+private struct RemoteAnalyticsKey: Equatable {
+    let query: UsageQuery.CacheKey
+    let device: String
+    let status: String
+    let search: String
+    let refreshID: Int
 }
 
-private struct RemoteConsoleDetailSession: Identifiable {
-    let id: String
-    let target: RemoteUserTarget
-    let devices: [RemoteConsoleDevice]
+private struct RemoteAnalyticsResult {
+    let key: RemoteAnalyticsKey
+    let snapshot: UsageAnalyticsSnapshot
 }
 
 struct RemoteConsoleUsage: View {
-    @EnvironmentObject private var management: RemoteGatewayManagement
     let target: RemoteUserTarget
+    @Environment(\.windowIsActive) private var active
+    @EnvironmentObject private var management: RemoteGatewayManagement
     @State private var filter = RemoteConsoleUsageFilter()
-    @State private var completed: RemoteConsoleUsageFilter?
-    @State private var analytics: JSONValue = .null
-    @State private var options: JSONValue = .null
+    @State private var showingLogs = false
+    @State private var showMoreFilters = false
+    @State private var period = UsageActivityPeriod.month
+    @State private var summary: RemoteAnalyticsResult?
+    @State private var activity: RemoteAnalyticsResult?
     @State private var devices: [RemoteConsoleDevice] = []
-    @State private var records: [UsageItem] = []
-    @State private var nextCursor: Double?
-    @State private var loadedQuery: UsageQuery?
-    @State private var total = 0.0
-    @State private var failed = false
-    @State private var more = false
-    @State private var detail: RemoteConsoleDetailSession?
-    @State private var showRequests = false
-    @State private var generation = UUID()
+    @State private var deviceError: String?
+    @State private var summaryError: String?
+    @State private var activityError: String?
+    @State private var refreshID = 0
+
+    private var query: UsageQuery? {
+        guard var query = filter.selection.query else { return nil }
+        query.ingress = filter.ingress
+        return query
+    }
+    private var activityQuery: UsageQuery? {
+        guard let query else { return nil }
+        var span = UsageQuery.last(days: period.days, now: Date(timeIntervalSince1970: query.to - 1), modelID: query.modelID)
+        span.ingress = query.ingress
+        return span
+    }
+    private func key(_ query: UsageQuery?) -> RemoteAnalyticsKey? {
+        query.map { RemoteAnalyticsKey(query: $0.cacheKey, device: filter.device, status: filter.status, search: filter.search.trimmingCharacters(in: .whitespacesAndNewlines), refreshID: refreshID) }
+    }
+    private var snapshot: UsageAnalyticsSnapshot? { summary?.key == key(query) ? summary?.snapshot : nil }
+    private var activitySnapshot: UsageAnalyticsSnapshot? {
+        key(activityQuery) == key(query) ? snapshot : activity?.key == key(activityQuery) ? activity?.snapshot : nil
+    }
+
+    private var deviceFilter: Binding<String>? {
+        management.capabilities.contains("apikey.list") || management.capabilities.contains("device.list") ? $filter.device : nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppMetrics.sectionSpacing) {
-            UsageFilters(selection: $filter.selection, options: options, showSourceFilter: false)
-            filters
-            Picker("用量视图", selection: $showRequests) {
-                Text("个人统计").tag(false); Text("请求记录").tag(true)
-            }.pickerStyle(.segmented).labelsHidden().frame(width: 260)
-            if filter.selection.query == nil { InfoNote(text: "请选择 1–366 天的有效日期范围。", color: .orange) }
-            else if failed { InfoNote(text: "无法读取所选范围的个人用量，请刷新重试。", color: .orange) }
-            else if completed != filter { ProgressView("正在读取个人用量…") }
-            else if showRequests { logRows }
-            else { metrics }
+            UsagePageHeading(showingLogs: $showingLogs)
+            if let message = management.message { InfoNote(text: message, color: .orange) }
+            if let deviceError { InfoNote(text: deviceError, color: .orange) }
+            if showingLogs {
+                UsageLogsView(selection: $filter.selection, options: snapshot?.value["options"] ?? .null,
+                              ingress: $filter.ingress, status: $filter.status, search: $filter.search,
+                              remote: target, deviceID: deviceFilter, devices: devices)
+            } else { overview }
         }
-        .task(id: RemoteUsageLoad(filter: filter, fetchedAt: management.fetchedAt)) { await load() }
-        .task(id: management.fetchedAt) {
+        .settingsPage()
+        .task(id: UsageRefreshKey(selection: key(query), active: active)) { await refresh(activityOnly: false) }
+        .task(id: UsageRefreshKey(selection: management.fetchedAt, active: active)) {
+            guard active else { return }
+            guard deviceFilter != nil else { devices = []; filter.device = ""; deviceError = nil; return }
             do {
-                let listed = try await target.call("device.list")
-                devices = try remoteConsoleDecode([RemoteConsoleDevice].self, listed)
-            } catch { if !Task.isCancelled { devices = [] } }
-        }
-        .sheet(item: $detail) { RemoteConsoleRequestDetail(session: $0) }
-    }
-
-    private var filters: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Picker("设备", selection: $filter.device) {
-                    Text("全部设备").tag("")
-                    ForEach(devices) { Text($0.name).tag($0.id) }
-                    let known = Set(devices.map(\.id))
-                    let observed = Set(records.compactMap { $0.value["token_details"]["remote_peer_id"].string }).union([filter.device])
-                    ForEach(observed.subtracting(known).filter { !$0.isEmpty }.sorted(), id: \.self) { Text($0).tag($0) }
-                }
-                Picker("入口", selection: $filter.ingress) {
-                    Text("全部入口").tag("")
-                    ForEach(["native", "ssh", "omp", "chatbot", "image", "unknown"], id: \.self) { Text(usageIngressName($0)).tag($0) }
-                }
-                Picker("结果", selection: $filter.status) {
-                    Text("全部").tag(""); Text("成功").tag("success"); Text("未成功").tag("unsuccessful"); Text("进行中").tag("active")
-                }
+                let op = management.capabilities.contains("apikey.list") ? "apikey.list" : "device.list"
+                let list = try remoteConsoleDecode([RemoteConsoleDevice].self, await target.call(op))
+                guard !Task.isCancelled, target.current else { return }
+                devices = list; deviceError = nil
+            } catch {
+                guard !Task.isCancelled, target.current else { return }
+                deviceError = "密钥列表未能更新，仍可查看个人用量。"
             }
-            TextField("搜索请求 ID 或模型", text: $filter.search).settingsField()
-        }.padding(14).cardSurface()
-    }
-
-    @ViewBuilder private var metrics: some View {
-        let groups = analytics["groups"].array
-        let totals = UsageTotals(rows: groups)
-        SettingsCard("个人用量与性能", symbol: "chart.bar") {
-            LabeledContent("费用 · USD", value: usageMoney(totals.cost, estimated: totals.costEstimated))
-            LabeledContent("输入 / 输出 Token", value: usageCount(totals.input, estimated: totals.estimated) + " / " + usageCount(totals.output, estimated: totals.estimated))
-            LabeledContent("请求 / 失败", value: usageCount(totals.sum("requests")) + " / " + usageCount(totals.sum("failures")))
-            LabeledContent("成功率", value: totals.successRate.map { String(format: "%.1f%%", $0) } ?? "—")
-            LabeledContent("输出速度 · TPS", value: usageRate(totals.tps))
-            LabeledContent("首 Token · P50 / P95", value: usageSeconds(analytics["performance"]["p50_first_token_ms"].number) + " / " + usageSeconds(analytics["performance"]["p95_first_token_ms"].number))
-            LabeledContent("请求耗时 · P50 / P95", value: usageSeconds(analytics["performance"]["p50_latency_ms"].number) + " / " + usageSeconds(analytics["performance"]["p95_latency_ms"].number))
         }
-        UsageDistributionChart(groups: groups, allowSourceGrouping: false).cardSurface()
-        UsageTrendChart(days: analytics["daily"].array.map(UsageDaily.init), intraday: loadedQuery?.isIntraday == true)
     }
 
-    private var logRows: some View {
-        SettingsCard("请求记录 · \(usageCount(total))", symbol: "list.bullet.rectangle") {
-            if records.isEmpty { Text("没有匹配的请求").foregroundStyle(.secondary) }
-            ForEach(records) { item in
-                let row = item.value
+    private var overview: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            UsageFilters(selection: $filter.selection, options: snapshot?.value["options"] ?? .null,
+                         showSourceFilter: false, deviceID: deviceFilter, devices: devices)
+            DisclosureGroup(isExpanded: $showMoreFilters) {
                 HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(row["model"].string ?? "未记录模型")
-                        Text("\(usageIngressName(row["ingress"].string)) · \(timestampLabel(row["started_at"]))")
-                            .font(.caption).foregroundStyle(.secondary)
+                    Picker("入口", selection: $filter.ingress) {
+                        Text("全部入口").tag("")
+                        ForEach(["native", "ssh", "omp", "chatbot", "image", "unknown"], id: \.self) { Text(usageIngressName($0)).tag($0) }
                     }
-                    Spacer(); Text(usageRequestStatus(row)); Text(usageCostMoney(row["cost"]))
-                    Button("详情…") { detail = .init(id: item.id, target: target, devices: devices) }
-                }
+                    Picker("结果", selection: $filter.status) {
+                        Text("全部结果").tag(""); Text("成功").tag("success"); Text("未成功").tag("unsuccessful"); Text("进行中").tag("active")
+                    }
+                    TextField("请求 ID 或模型", text: $filter.search).settingsField()
+                }.padding(.top, 5)
+            } label: {
+                Text(filter.ingress.isEmpty && filter.status.isEmpty && filter.search.isEmpty ? "更多筛选" : "更多筛选 · 已启用").font(AppTypography.caption)
             }
-            if nextCursor != nil { Button("载入更多") { Task { await loadMore() } }.disabled(more) }
-        }
-    }
-
-    private func load() async {
-        if !filter.selection.sourceID.isEmpty {
-            filter.selection.sourceID = ""
-        }
-        let requested = filter, tag = UUID()
-        generation = tag; failed = false
-        guard let query = requested.selection.query else { return }
-        do {
-            try await Task.sleep(for: .milliseconds(220))
-            let args = requested.fields(query)
-            let summary = try await target.call("usage.analytics", args)
-            let page = try await target.call("usage.requests", args)
-            guard filter == requested, generation == tag else { return }
-            let incoming = page["records"].array.compactMap { $0["attempt_id"].string == nil ? nil : UsageItem($0) }
-            let same = completed == requested && records.count > 50
-            let merged = usageMergeFirstPage(previous: same ? records : [], incoming: incoming, previousCursor: nextCursor, incomingCursor: page["next_cursor"].number, preserving: same, capacity: max(50, records.count))
-            records = merged.records; nextCursor = merged.nextCursor; total = page["total"].number ?? 0
-            analytics = summary; options = summary["options"]; loadedQuery = query; completed = requested
-        } catch { if generation == tag && filter == requested && !Task.isCancelled { failed = true } }
-    }
-
-    private func loadMore() async {
-        guard !more, completed == filter, let cursor = nextCursor, let query = loadedQuery else { return }
-        let requested = filter, tag = generation
-        var fields = requested.fields(query); fields["before"] = .number(cursor)
-        more = true; defer { more = false }
-        do {
-            let page = try await target.call("usage.requests", fields)
-            guard generation == tag, filter == requested else { return }
-            var seen = Set(records.map(\.id))
-            records += page["records"].array.compactMap { value in
-                guard let id = value["attempt_id"].string, seen.insert(id).inserted else { return nil }; return UsageItem(value)
-            }
-            nextCursor = page["next_cursor"].number
-        } catch { if generation == tag, filter == requested { failed = true } }
-    }
-}
-
-private struct RemoteConsoleRequestDetail: View {
-    @Environment(\.dismiss) private var dismiss
-    let session: RemoteConsoleDetailSession
-    @State private var record: JSONValue = .null
-    @State private var failed = false
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("请求详情").font(.title2); Text(session.target.endpoint).foregroundStyle(.secondary)
-            if failed { InfoNote(text: "无法读取此请求的详情。", color: .orange) }
-            else if record == .null { ProgressView() }
+            if query == nil { InfoNote(text: "请选择不超过 366 天的有效日期范围。", color: .orange) }
             else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        SettingsCard("执行信息", symbol: "list.bullet") {
-                            LabeledContent("请求 ID", value: record["request_id"].string ?? "—").textSelection(.enabled)
-                            LabeledContent("尝试 ID", value: session.id).textSelection(.enabled)
-                            LabeledContent("模型", value: record["model"].string ?? "—")
-                            LabeledContent("入口", value: usageIngressName(record["ingress"].string))
-                            if let peer = record["token_details"]["remote_peer_id"].string {
-                                LabeledContent("设备", value: session.devices.first { $0.id == peer }.map { "\($0.name) · \(peer)" } ?? peer).textSelection(.enabled)
+                if let summaryError { retryNote(summaryError) }
+                if let snapshot {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            let groups = snapshot.value["groups"].array
+                            UsageSummaryCard(groups: groups)
+                            UsageBreakdown(groups: groups, allowSourceGrouping: false) {
+                                UsagePerformanceMetrics(data: snapshot.value)
                             }
-                            LabeledContent("时间", value: timestampLabel(record["started_at"]))
-                            LabeledContent("结果", value: usageRequestStatus(record)); LabeledContent("耗时", value: usageSeconds(record["latency_ms"].number))
-                            if let status = record["http_status"].number { LabeledContent("HTTP 状态", value: String(format: "%.0f", status)) }
-                        }
-                        SettingsCard("Token 与计价", symbol: "dollarsign.circle") {
-                            LabeledContent("输入 / 输出", value: (record["input_tokens"].number.map { usageCount($0) } ?? "—") + " / " + (record["output_tokens"].number.map { usageCount($0) } ?? "—"))
-                            LabeledContent("缓存读取", value: record["cached_input_tokens"].number.map { usageCount($0) } ?? "—")
-                            let cost = record["cost"]
-                            LabeledContent("费用 · USD", value: usageCostMoney(cost))
-                            if cost != .null { LabeledContent("计价状态", value: usageCostStatus(cost)); LabeledContent("计价依据", value: usageBillingBasis(cost)) }
-                        }
+                            if let activitySnapshot {
+                                UsageActivityChart(days: usageActivityDays(activitySnapshot.daily, query: activitySnapshot.query), period: $period)
+                            } else if activityError == nil { ProgressView("正在读取活跃度…").controlSize(.small) }
+                            if let activityError { retryNote(activityError) }
+                            UsageTrendChart(days: snapshot.daily, intraday: snapshot.query.isIntraday)
+                            Text("更新于 " + snapshot.updatedAt.formatted(date: .omitted, time: .standard))
+                                .font(AppTypography.small).foregroundStyle(.secondary).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+                        }.padding(.bottom, 4)
                     }
-                }
+                } else if summaryError == nil { ProgressView("正在读取个人用量…") }
             }
-            HStack { Spacer(); Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction) }
-        }.padding(22).frame(width: 560, height: 590)
-        .task {
+        }
+        .task(id: UsageRefreshKey(selection: key(activityQuery) == key(query) ? nil : key(activityQuery), active: active)) {
+            activityError = nil
+            if key(activityQuery) != key(query) { await refresh(activityOnly: true) }
+        }
+    }
+
+    private func retryNote(_ message: String) -> some View {
+        HStack {
+            InfoNote(text: message, color: .orange)
+            Button("重试") { refreshID += 1 }.buttonStyle(.link)
+        }
+    }
+
+    private func refresh(activityOnly: Bool) async {
+        guard active else { return }
+        let requested = filter
+        let requestedKey = key(activityOnly ? activityQuery : query)
+        if activityOnly { activityError = nil } else { summaryError = nil }
+        guard let requestedKey else { return }
+        do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+        while !Task.isCancelled, target.current {
+            guard let query = activityOnly ? activityQuery : self.query, key(query) == requestedKey else { return }
             do {
-                let detail = try await session.target.call("usage.detail", ["attempt_id": .string(session.id)])
-                guard detail["record"]["attempt_id"].string == session.id else { throw RemoteConsoleError.invalid }
-                record = detail["record"]
-            } catch { if !Task.isCancelled { failed = true } }
+                let value = try await target.call("usage.analytics", requested.fields(query))
+                guard !Task.isCancelled, target.current, key(activityOnly ? activityQuery : self.query) == requestedKey else { return }
+                guard case .array = value["groups"], case .array = value["daily"] else { throw RemoteConsoleError.invalid }
+                let result = RemoteAnalyticsResult(key: requestedKey, snapshot: .init(query: query, value: value))
+                if activityOnly { activity = result; activityError = nil } else { summary = result; summaryError = nil }
+            } catch {
+                guard !Task.isCancelled, target.current else { return }
+                if activityOnly { activityError = "活跃度未能更新。" } else { summaryError = "个人用量未能更新。" }
+            }
+            do { try await Task.sleep(for: .seconds(activityOnly ? 30 : 15)) } catch { return }
         }
     }
 }

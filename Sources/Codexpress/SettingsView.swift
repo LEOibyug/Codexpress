@@ -13,6 +13,17 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: return "slider.horizontal.3"
         }
     }
+
+    static func remotePages(snapshot: RemoteUserSnapshot?, capabilities: Set<String>) -> [SettingsPage] {
+        guard let snapshot else { return [.overview, .general] }
+        var pages: [SettingsPage] = [.overview]
+        if case .object = snapshot.visibleRuntime { pages.append(.sources) }
+        if capabilities.contains("models.info") { pages.append(.models) }
+        if capabilities.contains("usage.analytics") { pages.append(.usage) }
+        if capabilities.contains("apikey.list") || capabilities.contains("device.list") { pages.append(.connections) }
+        pages.append(.general)
+        return pages
+    }
 }
 
 extension Notification.Name {
@@ -25,21 +36,19 @@ struct SettingsView: View {
     @State private var choosingGateway = false
     @State private var page: SettingsPage? = .overview
     @State private var connectionSection: ConnectionSection = .codex
-    private var remotePages: [SettingsPage] { [.overview, .models, .connections, .usage] }
+    private var availablePages: [SettingsPage] {
+        guard management.remoteSelected else { return SettingsPage.allCases }
+        let snapshot = management.userSnapshot
+        return SettingsPage.remotePages(snapshot: snapshot?.loadID == management.targetGeneration ? snapshot : nil,
+                                        capabilities: management.capabilities)
+    }
     private func remotePage(for candidate: SettingsPage?) -> SettingsPage {
         let selected = candidate ?? .overview
-        return remotePages.contains(selected) ? selected : .overview
-    }
-    private func remoteTitle(for item: SettingsPage) -> String {
-        switch item {
-        case .overview: "概览"
-        case .connections: management.capabilities.contains("apikey.list") ? "API 密钥" : "我的设备"
-        case .usage: "我的用量"
-        default: item.rawValue
-        }
+        return availablePages.contains(selected) ? selected : .overview
     }
 
     var body: some View {
+        let pages = availablePages
         NavigationSplitView {
             VStack(spacing: 0) {
                 Button { choosingGateway = true } label: {
@@ -48,38 +57,32 @@ struct SettingsView: View {
                 }.controlSize(.large).padding(.horizontal, 12).padding(.top, 12)
                     .help("切换正在使用的网关")
                 List(selection: $page) {
-                    if management.remoteSelected {
-                        Section("我的账号") {
-                            ForEach(remotePages) { navigationItem($0, title: remoteTitle(for: $0)) }
-                        }
-                    } else {
-                        Section("工作台") {
-                            ForEach([SettingsPage.overview, .sources, .models, .usage]) { navigationItem($0) }
-                        }
+                    Section("工作台") {
+                        ForEach(pages.filter { $0 != .connections && $0 != .general }) { navigationItem($0) }
+                    }
+                    if pages.contains(.connections) || pages.contains(.general) {
                         Section("配置") {
-                            navigationItem(.connections)
-                            navigationItem(.general)
+                            if pages.contains(.connections) { navigationItem(.connections) }
+                            if pages.contains(.general) { navigationItem(.general) }
                         }
                     }
                 }.listStyle(.sidebar).scrollContentBackground(.hidden)
                     .padding(.top, 6)
 
-                if management.remoteSelected {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(management.busy ? "正在连接…" : management.legacyTokenMigrationRequired ? "需更新用户密钥" : management.userSnapshot != nil ? "已连接远端" : "远端未连接")
-                        if let name = management.userSnapshot?.user.name {
-                            Text(name).font(AppTypography.small.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Text(management.endpoint).font(AppTypography.small).foregroundStyle(.secondary).lineLimit(2)
-                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                } else { gatewayFooter }
+                Group {
+                    if management.remoteSelected { remoteFooter } else { gatewayFooter }
+                }
+                .font(AppTypography.small)
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .background(AppPalette.well, in: RoundedRectangle(cornerRadius: 9))
+                .padding(.horizontal, 12).padding(.vertical, 14)
             }.navigationSplitViewColumnWidth(min: 180, ideal: 194, max: 218)
         } detail: {
             VStack(spacing: 0) {
                 if !management.remoteSelected { notices }
                 Group {
                     if management.remoteSelected {
-                        RemoteSettingsWorkspace(page: remotePage(for: page))
+                        RemoteGatewayConsole(page: remotePage(for: page))
                             .id(management.targetGeneration)
                     } else {
                         switch page ?? .overview {
@@ -99,10 +102,13 @@ struct SettingsView: View {
             .font(AppTypography.body).frame(minWidth: 960, minHeight: 700)
             .environment(\.windowIsActive, model.settingsWindowActive)
             .sheet(isPresented: $choosingGateway) { GatewayTargetSheet() }
-            .onChange(of: management.remoteSelected) { _, remote in
+            .onChange(of: management.remoteSelected) { _, _ in
                 page = .overview
             }
-            .onAppear { if management.remoteSelected { page = remotePage(for: page) } }
+            .onChange(of: pages, initial: true) { _, pages in
+                if let page, pages.contains(page) { return }
+                page = .overview
+            }
             .sheet(item: $model.creditResetRequest, onDismiss: { model.controlResetDismissed() }) { request in
                 ResetCreditsSheet(request: request).environmentObject(model)
             }
@@ -111,6 +117,21 @@ struct SettingsView: View {
                     page = management.remoteSelected ? remotePage(for: destination) : destination
                 }
             }
+    }
+
+    private var remoteFooter: some View {
+        let connected = management.userSnapshot != nil
+        let status = management.legacyTokenMigrationRequired ? "需更新用户密钥" : connected ? "已连接远端" : management.busy ? "正在连接…" : "远端未连接"
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                ActivityDot(color: connected ? .green : .orange)
+                Text(status).font(AppTypography.caption.weight(.medium))
+                Spacer(minLength: 0)
+                if management.busy { ProgressView().controlSize(.mini) }
+            }
+            if let name = management.userSnapshot?.user.name { Text(name).lineLimit(1) }
+            Text(management.endpoint).foregroundStyle(.secondary).lineLimit(2)
+        }
     }
 
     private var gatewayFooter: some View {
@@ -139,15 +160,12 @@ struct SettingsView: View {
                     Label("有可用更新", systemImage: "arrow.down.circle")
                 }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
             }
-        }.font(AppTypography.small)
-            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-            .background(AppPalette.well, in: RoundedRectangle(cornerRadius: 9))
-            .padding(.horizontal, 12).padding(.vertical, 14)
+        }
     }
 
-    private func navigationItem(_ item: SettingsPage, title: String? = nil) -> some View {
+    private func navigationItem(_ item: SettingsPage) -> some View {
         Label {
-            Text(title ?? item.rawValue).font(.system(size: 13, weight: page == item ? .medium : .regular))
+            Text(item.rawValue).font(.system(size: 13, weight: page == item ? .medium : .regular))
         } icon: {
             Image(systemName: item.symbol).font(.system(size: 14)).frame(width: 20)
         }.padding(.vertical, 5).tag(item)

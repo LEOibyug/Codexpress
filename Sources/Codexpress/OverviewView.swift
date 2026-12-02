@@ -20,9 +20,9 @@ struct OverviewView: View {
                 }
                 connection
                 HStack(spacing: 14) {
-                    metric("今日费用", symbol: "dollarsign.circle", value: usageMoney(totals.cost, estimated: totals.costEstimated), detail: totals.cost == nil ? "暂无已计价请求" : totals.costEstimated ? "含参考价估算" : "上游实际扣费")
-                    metric("今日 Token", symbol: "number", value: usageSnapshot == .null ? "—" : usageCount(totals.total, estimated: totals.estimated), detail: usageSnapshot == .null ? "等待用量数据" : "\(usageCount(totals.sum("requests"))) 次请求 · 入/出 \(totals.inputOutputRatio)")
-                    metric("进行中的请求", symbol: "waveform.path", value: model.running ? usageCount(model.status["inflight"].number ?? 0) : "—", detail: model.running ? "\(available) / \(model.sources.count) 个来源可用" : "网关未连接")
+                    OverviewMetric(title: "今日费用", symbol: "dollarsign.circle", value: usageMoney(totals.cost, estimated: totals.costEstimated), detail: totals.cost == nil ? "暂无已计价请求" : totals.costEstimated ? "含参考价估算" : "上游实际扣费")
+                    OverviewMetric(title: "今日 Token", symbol: "number", value: usageSnapshot == .null ? "—" : usageCount(totals.total, estimated: totals.estimated), detail: usageSnapshot == .null ? "等待用量数据" : "\(usageCount(totals.sum("requests"))) 次请求 · 入/出 \(totals.inputOutputRatio)")
+                    OverviewMetric(title: "进行中的请求", symbol: "waveform.path", value: model.running ? usageCount(model.status["inflight"].number ?? 0) : "—", detail: model.running ? "\(available) / \(model.sources.count) 个来源可用" : "网关未连接")
                 }
                 if let usageError { InfoNote(text: usageError, symbol: "clock", color: .orange) }
                 SettingsCard("来源状态", symbol: "server.rack", accessory: {
@@ -114,14 +114,6 @@ struct OverviewView: View {
         }.padding(20).cardSurface()
     }
 
-    private func metric(_ title: String, symbol: String, value: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: symbol).font(AppTypography.caption).foregroundStyle(.secondary)
-            Text(value).font(.system(size: 27, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.72)
-            Text(detail).font(AppTypography.small).foregroundStyle(.secondary)
-        }.padding(17).frame(maxWidth: .infinity, alignment: .leading).cardSurface()
-    }
-
     private func accountRow(_ source: Source, index: Int) -> some View {
         HStack(spacing: 12) {
             Text("\(index + 1)").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary).frame(width: 18)
@@ -167,5 +159,20 @@ struct OverviewView: View {
             }.padding(12).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .background(AppPalette.well, in: RoundedRectangle(cornerRadius: 8)).contentShape(Rectangle())
         }.buttonStyle(.plain)
+    }
+}
+
+struct OverviewMetric: View {
+    let title: String
+    let symbol: String
+    let value: String
+    let detail: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: symbol).font(AppTypography.caption).foregroundStyle(.secondary)
+            Text(value).font(.system(size: 27, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.72)
+            Text(detail).font(AppTypography.small).foregroundStyle(.secondary)
+        }.padding(17).frame(maxWidth: .infinity, alignment: .leading).cardSurface()
     }
 }

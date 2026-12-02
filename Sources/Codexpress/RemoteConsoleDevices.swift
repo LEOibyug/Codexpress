@@ -1,12 +1,42 @@
 import AppKit
 import SwiftUI
 
+private struct RemoteClientConnection<KeyControl: View>: View {
+    let target: RemoteUserTarget
+    @Binding var purpose: RemoteIngressPurpose
+    let usesAPIKeys: Bool
+    @ViewBuilder var keyControl: KeyControl
+    @State private var copied = false
+
+    var body: some View {
+        Picker("接入方式", selection: $purpose) {
+            ForEach([RemoteIngressPurpose.codex, .omp, .chat, .images], id: \.self) { Text($0.title).tag($0) }
+        }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 490)
+        SettingsCard("\(purpose.title) 接入", symbol: "cable.connector") {
+            let address = purpose.baseURL(endpoint: target.endpoint)
+            SettingRow(title: "Base URL", subtitle: address) {
+                Button(copied ? "已复制地址" : "复制地址") {
+                    guard target.current else { return }
+                    NSPasteboard.general.clearContents()
+                    copied = NSPasteboard.general.setString(address, forType: .string)
+                }
+            }
+            keyControl
+            if purpose == .omp {
+                Divider()
+                RemoteOMPSetupRow(subtitle: usesAPIKeys ? "扩展自动使用当前用户的有效 API 密钥。" : "扩展自动连接当前用户对应的网关配置。")
+            }
+        }.onChange(of: purpose) { _, _ in copied = false }
+    }
+}
+
 @MainActor
 struct RemoteConsoleAPIKeys: View {
+    @EnvironmentObject private var management: RemoteGatewayManagement
     let target: RemoteUserTarget
     let canEditSources: Bool
     @State private var purpose: RemoteIngressPurpose = .codex
-    @State private var keys: [KeyLabel] = []
+    @State private var keys: [KeyLabel]?
     @State private var name = ""
     @State private var revocation: KeyLabel?
     @State private var sourceEditor: SourceEditorKey?
@@ -18,32 +48,23 @@ struct RemoteConsoleAPIKeys: View {
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
-        SettingsCard("客户端接入", symbol: "cable.connector") {
-            RemoteOMPSetupRow(subtitle: "扩展自动使用当前用户的有效 API 密钥。")
-            Divider()
-            Picker("客户端用途", selection: $purpose) {
-                ForEach(RemoteIngressPurpose.allCases, id: \.self) { Text($0.title).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 490)
-            SettingRow(title: "Base URL", subtitle: purpose.baseURL(endpoint: target.endpoint)) {
-                Button("复制地址") {
-                    guard target.current else { return }
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(purpose.baseURL(endpoint: target.endpoint), forType: .string)
-                }
-            }
+        RemoteClientConnection(target: target, purpose: $purpose, usesAPIKeys: true) {
+            SettingRow(title: "API Key", subtitle: "从下方列表复制个人密钥，填入客户端的 API Key。") { EmptyView() }
         }
         SettingsCard("我的 API 密钥", symbol: "key", accessory: {
             Button("刷新") { run { try await reload() } }.disabled(busy)
         }) {
             if let message { InfoNote(text: message) }
-            if keys.isEmpty && !busy { Text("暂无 API 密钥").foregroundStyle(.secondary) }
-            ForEach(keys) { key in
+            if keys?.isEmpty == true { Text("暂无 API 密钥").foregroundStyle(.secondary) }
+            if keys == nil && busy { ProgressView("正在读取密钥…").controlSize(.small) }
+            ForEach(keys ?? []) { key in
                 SettingRow(title: key.name) {
                     HStack {
                         Button("复制密钥") {
                             run {
                                 let available = try await target.management.apiKeys(for: target.snapshot)
-                                guard let current = available.first(where: { $0.id == key.id }), target.current else { throw RemoteConsoleError.invalid }
+                                guard let current = available.first(where: { $0.id == key.id }), target.current,
+                                      management.capabilities.contains("apikey.list") else { throw RemoteConsoleError.invalid }
                                 guard RemoteIngressClipboard.shared.copy(current.key) else { throw RemoteConsoleError.invalid }
                                 message = "已复制密钥，60 秒后清除。"
                             }
@@ -52,27 +73,33 @@ struct RemoteConsoleAPIKeys: View {
                             Button("来源范围…") { sourceEditor = SourceEditorKey(id: id, name: key.name) }
                                 .accessibilityIdentifier("api-key-sources-\(key.id)")
                         }
-                        Button("撤销…", role: .destructive) { revocation = key }
+                        if management.capabilities.contains("apikey.revoke") {
+                            Button("撤销…", role: .destructive) { revocation = key }
+                        }
                     }.disabled(busy)
                 }
             }
-            SettingRow(title: "新增 API 密钥") {
-                HStack {
-                    TextField("密钥名称", text: $name).textFieldStyle(.roundedBorder).frame(maxWidth: 180)
-                    Button("创建") {
-                        let label = trimmed
-                        run {
-                            _ = try await target.call("apikey.issue", ["name": .string(label)])
-                            name = ""
-                            try await reload()
-                            await target.management.refresh()
-                        }
-                    }.disabled(trimmed.isEmpty || trimmed.utf8.count > 256)
-                }.disabled(busy)
+            if management.capabilities.contains("apikey.issue") {
+                SettingRow(title: "新增 API 密钥") {
+                    HStack {
+                        TextField("密钥名称", text: $name).settingsField().frame(maxWidth: 180)
+                        Button("创建") {
+                            let label = trimmed
+                            run {
+                                _ = try await target.call("apikey.issue", ["name": .string(label)])
+                                name = ""
+                                try await reload()
+                                await target.management.refresh()
+                            }
+                        }.disabled(trimmed.isEmpty || trimmed.utf8.count > 256)
+                    }.disabled(busy)
+                }
             }
         }
         .onAppear { run { try await reload() } }
+        .onChange(of: management.fetchedAt) { _, _ in run { try await reload() } }
         .onChange(of: canEditSources) { _, allowed in if !allowed { sourceEditor = nil } }
+        .onChange(of: management.capabilities.contains("apikey.revoke")) { _, allowed in if !allowed { revocation = nil } }
         .sheet(item: $sourceEditor) { key in
             if canEditSources {
                 RemoteKeySourceEditor(target: target, keyID: key.id, name: key.name).id(key.id)
@@ -255,19 +282,8 @@ struct RemoteConsoleDevices: View {
     }
 
     private var connectionCard: some View {
-        SettingsCard("客户端接入", subtitle: "选择客户端，将地址和当前用户的设备密钥分别填入 Base URL 和 API Key。", symbol: "cable.connector") {
-            Picker("客户端用途", selection: $purpose) {
-                ForEach(RemoteIngressPurpose.allCases, id: \.self) { Text($0.title).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 490).disabled(busy)
+        RemoteClientConnection(target: target, purpose: $purpose, usesAPIKeys: false) {
             Divider()
-            SettingRow(title: "Base URL", subtitle: purpose.baseURL(endpoint: target.endpoint)) {
-                Button("复制地址") {
-                    guard target.current else { return }
-                    let board = NSPasteboard.general
-                    board.clearContents()
-                    if board.setString(purpose.baseURL(endpoint: target.endpoint), forType: .string) { note = "已复制\(purpose.title)的接入地址。" }
-                }
-            }
             if let record = deviceRecord, let credential = record.credential {
                 SettingRow(title: "通用 API Key", subtitle: record.name) {
                     Button("复制密钥") { copyKey(credential.id) }.buttonStyle(.borderedProminent).disabled(busy)
@@ -285,10 +301,6 @@ struct RemoteConsoleDevices: View {
             }
             Text("四个推理入口共用这把设备密钥，配额与用量均计入当前用户。切换客户端只需更换地址；撤销后四个入口同时失效。")
                 .font(AppTypography.caption).foregroundStyle(.secondary)
-            if purpose == .omp {
-                Divider()
-                RemoteOMPSetupRow(subtitle: "扩展自动连接当前用户对应的网关配置。")
-            }
         }
     }
 

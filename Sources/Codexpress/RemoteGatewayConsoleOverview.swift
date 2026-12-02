@@ -16,19 +16,26 @@ struct RemoteConsoleOverview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: AppMetrics.sectionSpacing) {
             accountCard
+            HStack(spacing: 14) {
+                OverviewMetric(title: "今日费用", symbol: "dollarsign.circle", value: remoteMoney(user.totals.dailyUSD),
+                               detail: user.limits.dailyUSD.map { "每日限额 \(remoteMoney($0))" } ?? "无每日费用上限")
+                OverviewMetric(title: "今日 Token", symbol: "number", value: usageCount(Double(user.totals.dailyTokens)),
+                               detail: user.limits.dailyTokens.map { "每日上限 \(usageCount(Double($0)))" } ?? "无每日 Token 上限")
+                OverviewMetric(title: "进行中的请求", symbol: "waveform.path", value: user.activeRequests.formatted(),
+                               detail: user.limits.maxConcurrentRequests.map { "并发上限 \($0.formatted())" } ?? "无并发上限")
+            }
+            if case .object = target.snapshot.visibleRuntime { sourceCard }
             quotaCard
             clientCard
         }
     }
 
     private var accountCard: some View {
-        SettingsCard("账号与限额概览", symbol: "person.text.rectangle", accessory: {
+        SettingsCard("网关账号", subtitle: target.endpoint, symbol: "person.text.rectangle", accessory: {
             StatusPill(text: statusBadge.text, color: statusBadge.color, compact: true)
         }) {
             LabeledContent("当前用户", value: user.name)
             LabeledContent("到期时间", value: user.expiresAt.map { timestampLabel(.number(Double($0))) } ?? "长期有效")
-            let concLimit = user.limits.maxConcurrentRequests.map(String.init) ?? "不限"
-            LabeledContent("在途并发", value: "\(user.activeRequests) / \(concLimit)")
             LabeledContent("每分钟请求上限（RPM）", value: user.limits.rpm.map { "\($0) 次/分" } ?? "不限")
             LabeledContent("配额重置时区", value: remoteTimezoneLabel(user.timezoneOffsetMinutes))
             LabeledContent("下次日重置", value: timestampLabel(.number(Double(user.nextDayStart))))
@@ -36,8 +43,28 @@ struct RemoteConsoleOverview: View {
         }
     }
 
+    private var sourceCard: some View {
+        let projection = RemoteMenuUser(target.snapshot)
+        return SettingsCard("来源状态", symbol: "server.rack", accessory: {
+            Button("查看来源池") { navigate(.sources) }
+        }) {
+            if !projection.hasSourceStatus {
+                Text("网关尚未提供来源状态。").foregroundStyle(.secondary)
+            } else if projection.sources.isEmpty {
+                Text("暂无来源").foregroundStyle(.secondary)
+            } else {
+                ForEach(0..<min(4, projection.sources.count), id: \.self) { index in
+                    if index > 0 { Divider() }
+                    RemoteSourceStatusRow(source: projection.sources[index])
+                }
+            }
+        }
+    }
+
     private var quotaCard: some View {
-        SettingsCard("用量与配额进度", symbol: "gauge.with.dots.needle.bottom.50percent") {
+        SettingsCard("用量与配额进度", symbol: "gauge.with.dots.needle.bottom.50percent", accessory: {
+            if management.capabilities.contains("usage.analytics") { Button("查看用量") { navigate(.usage) } }
+        }) {
             usdRow("今日费用", used: user.totals.dailyUSD, limit: user.limits.dailyUSD)
             Divider()
             usdRow("本月费用", used: user.totals.monthlyUSD, limit: user.limits.monthlyUSD)
@@ -53,7 +80,11 @@ struct RemoteConsoleOverview: View {
     }
 
     private var clientCard: some View {
-        SettingsCard("本机客户端接入", symbol: "puzzlepiece.extension") {
+        SettingsCard("客户端与服务", symbol: "point.3.connected.trianglepath.dotted", accessory: {
+            if management.capabilities.contains("apikey.list") || management.capabilities.contains("device.list") {
+                Button("查看接入") { navigate(.connections) }
+            }
+        }) {
             if let ompError = management.ompMessage {
                 HStack(alignment: .center, spacing: 10) {
                     InfoNote(text: ompError, symbol: "exclamationmark.triangle", color: .orange)
@@ -64,6 +95,10 @@ struct RemoteConsoleOverview: View {
                 ? "扩展自动使用当前用户的有效 API 密钥。"
                 : "扩展自动连接当前用户对应的网关配置。")
         }
+    }
+
+    private func navigate(_ page: SettingsPage) {
+        NotificationCenter.default.post(name: .codexpressNavigate, object: page)
     }
 
     private func usdRow(_ title: String, used: Double, limit: Double?) -> some View {

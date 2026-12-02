@@ -32,21 +32,11 @@ struct UsageView: View {
     @State private var logStatus = ""
     @State private var logSearch = ""
     @State private var showingPrices = false
-    private var totals: UsageTotals { UsageTotals(rows: snapshot["groups"].array) }
     private var daily: [UsageDaily] { cachedSnapshot?.daily ?? [] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            PageHeading("用量", subtitle: showingLogs ? "查看单次请求、重试及错误详情" : "对比用量、费用与输出性能") {
-                Picker("用量视图", selection: $showingLogs) {
-                    Text("统计概览").tag(false)
-                    Text("连接日志").tag(true)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.regular)
-                .frame(width: 250)
-            }
+            UsagePageHeading(showingLogs: $showingLogs)
             Group {
                 if showingLogs {
                     UsageLogsView(selection: $model.usageSelection, options: snapshot["options"],
@@ -64,8 +54,11 @@ struct UsageView: View {
             if let loadError { InfoNote(text: loadError, color: .orange) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    summary
-                    breakdown
+                    let groups = snapshot["groups"].array
+                    UsageSummaryCard(groups: groups)
+                    UsageBreakdown(groups: groups, allowSourceGrouping: true) {
+                        UsagePerformanceCard(selection: selection, snapshot: snapshot)
+                    }
                     UsageActivityCard(selection: selection)
                     UsageTrendChart(days: daily, intraday: snapshotQuery?.isIntraday == true)
                     HStack {
@@ -96,16 +89,46 @@ struct UsageView: View {
             }
         }
     }
-    private var breakdown: some View {
+}
+
+struct UsagePageHeading: View {
+    @Binding var showingLogs: Bool
+
+    var body: some View {
+        PageHeading("用量", subtitle: showingLogs ? "查看单次请求、重试及错误详情" : "对比用量、费用与输出性能") {
+            Picker("用量视图", selection: $showingLogs) {
+                Text("统计概览").tag(false)
+                Text("连接日志").tag(true)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.regular)
+            .frame(width: 250)
+        }
+    }
+}
+
+struct UsageBreakdown<Performance: View>: View {
+    let groups: [JSONValue]
+    let allowSourceGrouping: Bool
+    @ViewBuilder var performance: Performance
+
+    var body: some View {
         HStack(alignment: .top, spacing: 0) {
-            UsageDistributionChart(groups: snapshot["groups"].array).frame(maxWidth: .infinity, maxHeight: .infinity)
-            UsagePerformanceCard(selection: selection, snapshot: snapshot).frame(maxWidth: .infinity)
+            UsageDistributionChart(groups: groups, allowSourceGrouping: allowSourceGrouping).frame(maxWidth: .infinity, maxHeight: .infinity)
+            performance.frame(maxWidth: .infinity)
         }
         .fixedSize(horizontal: false, vertical: true)
         .overlay { Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1).padding(.vertical, 18).allowsHitTesting(false) }
         .cardSurface()
     }
-    private var summary: some View {
+}
+
+struct UsageSummaryCard: View {
+    let groups: [JSONValue]
+
+    var body: some View {
+        let totals = UsageTotals(rows: groups)
         HStack(alignment: .top, spacing: 0) {
             summaryMetric("费用 · USD", value: usageMoney(totals.cost, estimated: totals.costEstimated), detail: totals.cost == nil ? "暂无已计价请求" : totals.costEstimated ? "参考价估算" : "实际扣费", prominent: true)
             Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1, height: 64).padding(.horizontal, 20)
@@ -122,7 +145,6 @@ struct UsageView: View {
             if let detail { Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
-
 }
 
 struct UsageFilters: View {
@@ -130,6 +152,12 @@ struct UsageFilters: View {
     let options: JSONValue
     var sourceTitle = "全部来源"
     var showSourceFilter = true
+    var deviceID: Binding<String>? = nil
+    var devices: [RemoteConsoleDevice] = []
+    private var clearLabel: String {
+        if deviceID != nil { return "清除 API 密钥与模型筛选" }
+        return showSourceFilter ? "清除来源与模型筛选" : "清除模型筛选"
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .bottom, spacing: 14) {
@@ -141,7 +169,18 @@ struct UsageFilters: View {
                         Text("近 7 天").tag(UsagePeriod.days(7)); Text("近 30 天").tag(UsagePeriod.days(30)); Text("近 90 天").tag(UsagePeriod.days(90)); Text("近 365 天").tag(UsagePeriod.days(365)); Text("自定义").tag(UsagePeriod.custom)
                     }.labelsHidden().frame(maxWidth: .infinity)
                 }.frame(width: 138)
-                if showSourceFilter {
+                if let deviceID {
+                    VStack(alignment: .leading, spacing: 6) {
+                        filterLabel("API 密钥")
+                        Picker("API 密钥", selection: deviceID) {
+                            Text("全部 API 密钥").tag("")
+                            if !deviceID.wrappedValue.isEmpty && !devices.contains(where: { $0.id == deviceID.wrappedValue }) {
+                                Text("已选 API 密钥").tag(deviceID.wrappedValue)
+                            }
+                            ForEach(devices) { device in Text(device.name).tag(device.id) }
+                        }.labelsHidden().frame(maxWidth: .infinity)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                } else if showSourceFilter {
                     VStack(alignment: .leading, spacing: 6) {
                         filterLabel("来源")
                         Picker("来源", selection: $selection.sourceID) {
@@ -164,10 +203,11 @@ struct UsageFilters: View {
                     cleared.sourceID = ""
                     cleared.modelID = ""
                     selection = cleared
+                    deviceID?.wrappedValue = ""
                 } label: {
                     Text("清除")
-                }.accessibilityLabel(showSourceFilter ? "清除来源与模型筛选" : "清除模型筛选").help(showSourceFilter ? "清除来源与模型筛选" : "清除模型筛选")
-                    .disabled(selection.sourceID.isEmpty && selection.modelID.isEmpty)
+                }.accessibilityLabel(clearLabel).help(clearLabel)
+                    .disabled(selection.sourceID.isEmpty && selection.modelID.isEmpty && (deviceID?.wrappedValue ?? "").isEmpty)
             }.controlSize(.regular).font(.system(size: 13))
             if selection.period == .custom {
                 HStack(spacing: 16) {

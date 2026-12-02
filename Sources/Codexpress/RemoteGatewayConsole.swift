@@ -70,15 +70,6 @@ struct RemoteGatewayConsole: View {
     @State private var choosingGateway = false
     @State private var modelRefreshID = UUID()
 
-    private var pageTitle: String {
-        switch page {
-        case .overview: "概览"
-        case .connections: management.capabilities.contains("apikey.list") ? "API 密钥" : "我的设备"
-        case .usage: "我的用量"
-        default: page.rawValue
-        }
-    }
-
     private var subtitle: String {
         if let user = management.userSnapshot?.user {
             return "\(user.name) · \(management.endpoint)"
@@ -87,9 +78,30 @@ struct RemoteGatewayConsole: View {
     }
 
     var body: some View {
+        Group {
+            if page == .general {
+                GeneralSettingsPage(subtitle: "管理这台 Mac 的应用偏好与网关连接。") {
+                    SettingsCard("网关连接", symbol: "network") {
+                        SettingRow(title: "远端网关", subtitle: subtitle) {
+                            Button("切换网关…") { choosingGateway = true }
+                        }
+                    }
+                }
+            } else if page == .usage, let snapshot = management.userSnapshot, snapshot.loadID == management.targetGeneration,
+               !management.legacyTokenMigrationRequired {
+                RemoteConsoleUsage(target: RemoteUserTarget(management, snapshot)).id(management.targetGeneration)
+            } else { workspace }
+        }
+        .sheet(isPresented: $choosingGateway) { GatewayTargetSheet() }
+        .background(WindowOpenRefresh(refresh: {
+            if !management.legacyTokenMigrationRequired { Task { await management.refresh() } }
+        }))
+    }
+
+    private var workspace: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: AppMetrics.sectionSpacing) {
-                PageHeading(pageTitle, subtitle: subtitle) {
+                PageHeading(page.rawValue, subtitle: subtitle) {
                     Button("刷新") {
                         Task {
                             await management.refresh()
@@ -118,8 +130,8 @@ struct RemoteGatewayConsole: View {
                             if management.capabilities.contains("apikey.list") {
                                 RemoteConsoleAPIKeys(target: target, canEditSources: target.canEditKeySources)
                             } else { RemoteConsoleDevices(target: target) }
-                        case .usage: RemoteConsoleUsage(target: target)
-                        case .sources, .general: EmptyView()
+                        case .sources: RemoteConsoleSources(snapshot: snapshot)
+                        case .usage, .general: EmptyView()
                         }
                     }.id(page).id(management.targetGeneration)
                 } else if management.busy {
@@ -129,12 +141,6 @@ struct RemoteGatewayConsole: View {
                 }
             }.settingsPage()
         }
-        .sheet(isPresented: $choosingGateway) { GatewayTargetSheet() }
-        .background(WindowOpenRefresh(refresh: {
-            if !management.legacyTokenMigrationRequired {
-                Task { await management.refresh() }
-            }
-        }))
     }
 }
 
