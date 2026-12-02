@@ -10,7 +10,6 @@ use self::{
 };
 use crate::{
     model::{AppState, Source},
-    model_policy::ClientKind,
     routing, transport,
     usage::content_units,
 };
@@ -61,14 +60,13 @@ fn recovery_timeout(retry_after: u64) -> Response<Body> {
     response
 }
 
-async fn quota_unavailable(state: &Arc<AppState>, client: ClientKind, model: &str, saw_quota: bool) -> Option<Response<Body>> {
+async fn quota_unavailable(state: &Arc<AppState>, model: &str, saw_quota: bool) -> Option<Response<Body>> {
     let settings = state.settings.read().await.clone();
     let policies = state.model_policies.read().await;
     let sources = state.sources.read().await;
     let matching = sources.iter().filter(|runtime| {
         let source = &runtime.source;
         source.enabled
-            && settings.client_source_ids.allows(client, &source.id)
             && crate::model_policy::source_allowed(&policies, model, &source.id)
             && (model.is_empty() || source.models.is_empty() || source.models.iter().any(|m| m == model))
             && (settings.mode != "fixed" || settings.fixed_source_id.as_ref() == Some(&source.id))
@@ -963,7 +961,7 @@ async fn forward_once(
         // state. A portable turn can leave an affinity its outlet no longer allows.
         let needs_origin = binding.is_some() || opaque_state || origin.is_some();
         let all: Vec<_> = runtimes.iter()
-            .filter(|r| needs_origin || route_settings.client_source_ids.allows(client_kind, &r.source.id))
+            .filter(|r| needs_origin || crate::remote::source_allowed(&r.source.id))
             .map(|r| r.source.clone()).collect();
         stored_key
             .as_deref()
@@ -1185,7 +1183,7 @@ async fn forward_once(
         if let Some(response) = restore_error.filter(|_| !saw_quota) {
             return *response;
         }
-        if let Some(response) = quota_unavailable(&state, client_kind, model, saw_quota).await {
+        if let Some(response) = quota_unavailable(&state, model, saw_quota).await {
             return response;
         }
         return error(
@@ -1665,7 +1663,7 @@ async fn forward_once(
                 let retry = Request::from_parts(parts, Body::from(bytes));
                 return Box::pin(forward_once(state, retry, rebuild, replans + 1)).await;
             }
-            if !state.settings.read().await.client_source_ids.allows(client_kind, &source.id) {
+            if !crate::remote::source_allowed(&source.id) {
                 break;
             }
             let Some(ticket) = state.quota_recovery.try_admit().filter(|epoch| *epoch == route_epoch) else {
@@ -2417,7 +2415,7 @@ async fn forward_once(
         }
     }
     if saw_quota {
-        return quota_unavailable(&state, client_kind, model, true).await.expect("quota failure response");
+        return quota_unavailable(&state, model, true).await.expect("quota failure response");
     }
     last_error.unwrap_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "所有来源暂时不可用"))
 }

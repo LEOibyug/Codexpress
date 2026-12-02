@@ -30,14 +30,14 @@ pub async fn candidates(state: &Arc<AppState>, model: &str, binding: Option<&str
 }
 pub async fn candidates_with_session(
     state: &Arc<AppState>,
-    client: ClientKind,
+    _client: ClientKind,
     model: &str,
     binding: Option<&str>,
     session: Option<&str>,
 ) -> Vec<Source> {
     // An empty model also serves discovery requests, which do not take a
     // conversation slot. Generation always rechecks capacity during reserve.
-    candidate_sources(state, client, model, binding, session, !model.is_empty()).await
+    candidate_sources(state, model, binding, session, !model.is_empty()).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -63,7 +63,7 @@ pub(crate) struct RecoveryOrigin<'a> {
 /// happens here, and no state lock is retained across a timer wait.
 pub(crate) async fn wait_for_recovery(
     state: &Arc<AppState>,
-    client: ClientKind,
+    _client: ClientKind,
     model: &str,
     binding: Option<&str>,
     session: Option<&str>,
@@ -73,7 +73,7 @@ pub(crate) async fn wait_for_recovery(
     loop {
         let snapshot = tokio::time::timeout_at(
             deadline,
-            recovery_readiness(state, client, model, binding, session, origin),
+            recovery_readiness(state, model, binding, session, origin),
         )
         .await;
         let retry_after = match snapshot {
@@ -93,7 +93,6 @@ pub(crate) async fn wait_for_recovery(
 
 async fn recovery_readiness(
     state: &Arc<AppState>,
-    client: ClientKind,
     model: &str,
     binding: Option<&str>,
     session: Option<&str>,
@@ -118,7 +117,6 @@ async fn recovery_readiness(
     for runtime in runtimes.iter() {
         let source = &runtime.source;
         if !source.enabled
-            || !settings.client_source_ids.allows(client, &source.id)
             || !source.has_credentials()
             || !model_policy::source_allowed(&policies, model, &source.id)
             || !(model.is_empty()
@@ -156,8 +154,8 @@ async fn recovery_readiness(
 /// Revalidate a source for a caller that already owns its capacity lease.
 /// Anonymous leases have no reusable session key, so reserving the last slot
 /// must not make this request reject its own source during preflight.
-pub async fn source_is_eligible(state: &Arc<AppState>, client: ClientKind, source: &Source, model: &str) -> bool {
-    candidate_sources(state, client, model, None, None, false)
+pub async fn source_is_eligible(state: &Arc<AppState>, _client: ClientKind, source: &Source, model: &str) -> bool {
+    candidate_sources(state, model, None, None, false)
         .await
         .iter()
         .any(|candidate| candidate.id == source.id && candidate.identity() == source.identity())
@@ -167,7 +165,7 @@ pub async fn source_is_eligible(state: &Arc<AppState>, client: ClientKind, sourc
 /// Keep values on this explicit allowlist: source and request strings are private.
 pub(crate) async fn rejection_diagnostics(
     state: &Arc<AppState>,
-    client: ClientKind,
+    _client: ClientKind,
     model: &str,
     session: Option<&str>,
 ) -> Value {
@@ -192,7 +190,7 @@ pub(crate) async fn rejection_diagnostics(
                 json!({
                     "index":index,
                     "enabled":source.enabled,
-                    "client_allowed":settings.client_source_ids.allows(client, &source.id),
+                    "key_allowed":crate::remote::source_allowed(&source.id),
                     "model_supported":model_policy::source_allowed(&policies, model, &source.id)
                         && (model.is_empty() || source.models.is_empty()
                             || source.models.iter().any(|candidate| candidate == model)),
@@ -212,7 +210,6 @@ pub(crate) async fn rejection_diagnostics(
 
 async fn candidate_sources(
     state: &Arc<AppState>,
-    client: ClientKind,
     model: &str,
     binding: Option<&str>,
     session: Option<&str>,
@@ -238,7 +235,6 @@ async fn candidate_sources(
         .filter(|runtime| {
             let source = &runtime.source;
             source.enabled
-                && settings.client_source_ids.allows(client, &source.id)
                 && source.has_credentials()
                 && model_policy::source_allowed(&policies, model, &source.id)
                 && (model.is_empty()
@@ -394,7 +390,7 @@ pub async fn reserve(
 /// recovered source must not discard the last confirmed route or its context.
 pub async fn reserve_idle_return(
     state: &Arc<AppState>,
-    client: ClientKind,
+    _client: ClientKind,
     model: &str,
     session: &str,
 ) -> Option<(Source, crate::affinity::RouteLease)> {
@@ -405,7 +401,7 @@ pub async fn reserve_idle_return(
         return None;
     }
     let sources = state.sources.read().await;
-    let mut all: Vec<_> = sources.iter().filter(|r| settings.client_source_ids.allows(client, &r.source.id))
+    let mut all: Vec<_> = sources.iter().filter(|r| crate::remote::source_allowed(&r.source.id))
         .map(|r| r.source.clone()).collect();
     model_policy::sort_sources(&policies, model, &mut all);
     let preferred = state.affinity.preferred(session, &all)?;
@@ -413,7 +409,7 @@ pub async fn reserve_idle_return(
     let from_rank = all.iter().position(|source| source.id == preferred)?;
     let mut targets: Vec<_> = sources.iter().filter(|runtime| {
         let source = &runtime.source;
-        source.enabled && settings.client_source_ids.allows(client, &source.id)
+        source.enabled
             && source.has_credentials() && model_policy::source_allowed(&policies, model, &source.id)
             && (if custom_sources {
                 all.iter().position(|candidate| candidate.id == source.id).is_some_and(|rank| rank < from_rank)
@@ -446,13 +442,13 @@ pub async fn reserve_idle_return(
 }
 pub async fn reserve_for_model(
     state: &Arc<AppState>,
-    client: ClientKind,
+    _client: ClientKind,
     source: &Source,
     session: Option<&str>,
     continuation: bool,
     model: &str,
 ) -> Option<crate::affinity::RouteLease> {
-    reserve_model_with_policy(state, client, source, session, continuation, model, false).await
+    reserve_model_with_policy(state, source, session, continuation, model, false).await
 }
 
 /// Used for a reconstructed context or probing an unbound upstream ID after
@@ -460,17 +456,16 @@ pub async fn reserve_for_model(
 /// the prior soft affinity without granting low-quota continuation privileges.
 pub async fn reserve_context_handoff_for_model(
     state: &Arc<AppState>,
-    client: ClientKind,
+    _client: ClientKind,
     source: &Source,
     session: Option<&str>,
     model: &str,
 ) -> Option<crate::affinity::RouteLease> {
-    reserve_model_with_policy(state, client, source, session, false, model, true).await
+    reserve_model_with_policy(state, source, session, false, model, true).await
 }
 
 async fn reserve_model_with_policy(
     state: &Arc<AppState>,
-    client: ClientKind,
     source: &Source,
     session: Option<&str>,
     continuation: bool,
@@ -478,7 +473,7 @@ async fn reserve_model_with_policy(
     allow_handoff: bool,
 ) -> Option<crate::affinity::RouteLease> {
     let settings = state.settings.read().await.clone();
-    if !settings.client_source_ids.allows(client, &source.id) {
+    if !crate::remote::source_allowed(&source.id) {
         return None;
     }
     let policies = state.model_policies.read().await.clone();
@@ -497,7 +492,6 @@ async fn reserve_model_with_policy(
         .iter()
         .filter(|runtime| {
             runtime.source.enabled
-                && settings.client_source_ids.allows(client, &runtime.source.id)
                 && runtime.source.has_credentials()
                 && model_policy::source_allowed(&policies, model, &runtime.source.id)
                 && (model.is_empty()
@@ -692,7 +686,7 @@ mod tests {
             "disabled",
             "model",
             "model_policy",
-            "client_sources",
+            "key_sources",
             "fixed",
             "auth",
             "quota",
@@ -704,6 +698,7 @@ mod tests {
             let mut runtime = SourceRuntime::new(recovery_source());
             runtime.health = "cooldown".into();
             runtime.cooldown_until = Some(now() + 60);
+            crate::remote::prepare_test_key(&state, "recovery-key");
             match case {
                 "disabled" => runtime.source.enabled = false,
                 "model" => runtime.source.models = vec!["different".into()],
@@ -714,8 +709,8 @@ mod tests {
                         clients: vec![crate::model_policy::ClientKind::Codex],
                     }].into();
                 }
-                "client_sources" => {
-                    state.settings.write().await.client_source_ids = serde_json::from_value(json!({"codex":[]})).unwrap();
+                "key_sources" => {
+                    state.remote.set_source_ids("recovery-key", Some(Default::default())).unwrap();
                 }
                 "fixed" => {
                     let mut settings = state.settings.write().await;
@@ -732,7 +727,7 @@ mod tests {
             }
             *state.sources.write().await = vec![runtime];
             assert_eq!(
-                wait_for_recovery(
+                crate::remote::with_source_key(state.clone(), "recovery-key".into(), wait_for_recovery(
                     &state,
                     ClientKind::Codex,
                     "m",
@@ -742,7 +737,7 @@ mod tests {
                         source_id: "recovery", identity: None,
                     }),
                     tokio::time::Instant::now() + std::time::Duration::from_millis(60)
-                )
+                ))
                 .await,
                 RecoveryWait::Unavailable,
                 "{case} must not be bypassed by recovery"
@@ -873,7 +868,7 @@ mod tests {
         assert_eq!(
             rows[1],
             json!({
-                "index":1,"enabled":true,"client_allowed":true,"model_supported":true,"fixed_selected":true,
+                "index":1,"enabled":true,"key_allowed":true,"model_supported":true,"fixed_selected":true,
                 "quota_available":false,"capacity_available":true,"health":"exhausted",
                 "remaining_cooldown_seconds":0
             })

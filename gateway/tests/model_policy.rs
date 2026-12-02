@@ -15,7 +15,7 @@ use codexpress_gateway::{
     management,
     model::{AppState, Source},
     model_policy::ClientKind,
-    relay, routing,
+    remote, routing,
 };
 use serde_json::{json, Value};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
@@ -45,14 +45,14 @@ async fn ids(state: &Arc<AppState>, model: &str, session: Option<&str>) -> Vec<S
         .into_iter().map(|source| source.id).collect()
 }
 
-async fn send(state: &Arc<AppState>, model: &str, thread: &str) -> StatusCode {
+async fn send(state: &Arc<AppState>, key: &str, model: &str, thread: &str) -> StatusCode {
     let request = Request::builder().method("POST").uri("/v1/responses")
-        .header("host", "127.0.0.1:0")
-        .header("authorization", "Bearer fixture")
+        .header("host", format!("localhost:{}", state.port))
+        .header("authorization", format!("Bearer {key}"))
         .header("thread-id", thread)
         .body(Body::from(serde_json::to_vec(&json!({"model":model,"input":"hello"})).unwrap()))
         .unwrap();
-    let response = relay::router(state.clone()).oneshot(request).await.unwrap();
+    let response = remote::router(state.clone()).oneshot(request).await.unwrap();
     let status = response.status();
     to_bytes(response.into_body(), 10000).await.unwrap();
     status
@@ -71,8 +71,7 @@ async fn model_order_overrides_global_and_load_order_without_losing_allowed_affi
     occupied.commit().unwrap();
     drop(occupied);
     for load_balance in [false, true] {
-        sync(&state, &sources, json!({"load_balance":load_balance,"model_policies":policies,
-            "client_source_ids":{"codex":["a","b"]}})).await;
+        sync(&state, &sources, json!({"load_balance":load_balance,"model_policies":policies})).await;
         assert_eq!(ids(&state, "left", None).await, ["b", "a"]);
         assert_eq!(ids(&state, "right", None).await, ["a", "b"]);
     }
@@ -80,8 +79,8 @@ async fn model_order_overrides_global_and_load_order_without_losing_allowed_affi
     sticky.commit().unwrap();
     drop(sticky);
     assert_eq!(ids(&state, "left", Some("sticky")).await, ["a", "b"]);
-    for filter in [json!({"model_policies":[{"model":"left","source_ids":["b"]}]}),
-        json!({"client_source_ids":{"codex":["b"]}})] {
+    {
+        let filter = json!({"model_policies":[{"model":"left","source_ids":["b"]}]});
         sync(&state, &sources, filter.clone()).await;
         assert_eq!(ids(&state, "left", Some("sticky")).await, ["b"]);
         assert!(routing::reserve_for_model(&state, ClientKind::Codex, &sources[0], Some("sticky"), true, "left").await.is_none());
@@ -118,8 +117,7 @@ async fn idle_return_uses_model_order_instead_of_raw_source_priority() {
     drop(database);
     let restored = AppState::new(dir.path().into(), 0, "fixture".into()).unwrap();
     sync(&restored, &sources, json!({"load_balance":true,"idle_return_minutes":1,
-        "model_policies":[{"model":"left","source_ids":["b","a"]}], "client_source_ids":{"omp":["a"]}})).await;
-    assert!(routing::reserve_idle_return(&restored, ClientKind::Omp, "left", "idle").await.is_none());
+        "model_policies":[{"model":"left","source_ids":["b","a"]}]})).await;
     let (target, lease) = routing::reserve_idle_return(&restored, ClientKind::Codex, "left", "idle").await.unwrap();
     assert_eq!(target.id, "b");
     drop(lease);
@@ -154,34 +152,36 @@ async fn takeover_fallback_and_portable_continuation_respect_the_allowed_source_
     }
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new(dir.path().into(), 0, "fixture".into()).unwrap();
+    let device = state.remote.prepare(serde_json::from_value(json!({"id":"device","name":"device","host":"localhost","config":""})).unwrap()).unwrap();
+    let bearer = device["key"].as_str().unwrap();
     sync(&state, &sources, json!({"load_balance":true,"model_policies":[
         {"model":"left","source_ids":["b","a"]},
         {"model":"right","source_ids":["a"]}
     ]})).await;
-    assert_eq!(send(&state, "left", "ordered").await, StatusCode::OK);
+    assert_eq!(send(&state, bearer, "left", "ordered").await, StatusCode::OK);
     assert_eq!(*calls.lock().unwrap(), ["b"]);
     calls.lock().unwrap().clear();
     let trial = management::dispatch(&state, "routing.try", json!({"source_id":"b"})).await.unwrap();
-    assert_eq!(send(&state, "right", "not-a-takeover").await, StatusCode::OK);
+    assert_eq!(send(&state, bearer, "right", "not-a-takeover").await, StatusCode::OK);
     assert_eq!(state.manual_routing.status()["id"], trial["id"]);
     assert_eq!(*calls.lock().unwrap(), ["a"]);
-    // The model now permits the pending takeover, but the Codex outlet does not.
-    // Conversely, the outlet permits c, which is outside this model's pool.
-    sync(&state, &sources, json!({"model_policies":[{"model":"right","source_ids":["b","a"]}],
-        "client_source_ids":{"codex":["c","a"],"omp":["b"]}})).await;
+    // The model permits the takeover but this key does not. Conversely this key permits c, outside the model pool.
+    sync(&state, &sources, json!({"model_policies":[{"model":"right","source_ids":["b","a"]}]})).await;
+    state.remote.set_source_ids("device", Some(["c".into(), "a".into()].into())).unwrap();
     calls.lock().unwrap().clear();
     reject_a.store(true, Ordering::SeqCst);
-    assert_ne!(send(&state, "right", "no-forbidden-fallback").await, StatusCode::OK);
+    assert_ne!(send(&state, bearer, "right", "no-forbidden-fallback").await, StatusCode::OK);
     assert_eq!(*calls.lock().unwrap(), ["a"]);
     assert_eq!(state.manual_routing.status()["id"], trial["id"]);
 
     // A past handoff on b must not strand a portable turn there after revocation.
-    let key = codexpress_gateway::affinity::key("thread:ordered", "left");
+    let key = codexpress_gateway::affinity::key("remote:device:thread:ordered", "left");
     assert_eq!(state.affinity.preferred(&key, &sources).as_deref(), Some("b"));
     state.affinity.confirm_exclusions(&key, &std::collections::HashSet::from(["rebuilt".into()])).unwrap();
-    sync(&state, &sources, json!({"load_balance":true,"client_source_ids":{"codex":["c"]}})).await;
+    sync(&state, &sources, json!({"load_balance":true})).await;
+    state.remote.set_source_ids("device", Some(["c".into()].into())).unwrap();
     calls.lock().unwrap().clear();
-    assert_eq!(send(&state, "left", "ordered").await, StatusCode::OK);
+    assert_eq!(send(&state, bearer, "left", "ordered").await, StatusCode::OK);
     assert_eq!(*calls.lock().unwrap(), ["c"]);
     for task in tasks { task.abort(); }
 }

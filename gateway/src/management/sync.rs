@@ -103,9 +103,9 @@ impl SyncRequest {
                 bail!("来源标识不能重复");
             }
         }
-        let client_source_ids: crate::model_policy::ClientSourceIds = payload.get("client_source_ids")
-            .map(serde::Deserialize::deserialize).transpose().context("接入端来源范围格式错误")?.unwrap_or_default();
-        client_source_ids.validate_sources(&ids)?;
+        if payload.get("client_source_ids").is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty())) {
+            bail!("不再支持按出口限制来源；请先确认旧规则并改为按 API Key 设置");
+        }
         if mode == "fixed"
             && !sources
                 .iter()
@@ -122,7 +122,6 @@ impl SyncRequest {
                 strict_priority: true,
                 mode: mode.into(),
                 fixed_source_id: fixed,
-                client_source_ids: Arc::new(client_source_ids),
                 load_balance,
                 official_low_quota_percent: threshold,
                 auto_reset_weekly_accounts,
@@ -272,8 +271,9 @@ pub(super) async fn handle(state: &Arc<AppState>, payload: Value) -> Result<Valu
         *state.last_pricing_sources.lock().await = Some(pricing_sources);
     }
     let model_compaction_revision = crate::model_catalog::configuration_revision(
-        &model_compaction, &next, &model_policies, &settings.mode, settings.fixed_source_id.as_deref(), &settings.client_source_ids,
+        &model_compaction, &next, &model_policies, &settings.mode, settings.fixed_source_id.as_deref(),
     );
+    state.remote.retain_sources(&ids)?;
     // Odd revisions describe publication in progress. Readers must not
     // submit using a mixture of old routing settings and new sources.
     state.routing_revision.fetch_add(1, Ordering::AcqRel);

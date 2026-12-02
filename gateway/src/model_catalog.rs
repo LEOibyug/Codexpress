@@ -76,7 +76,6 @@ pub(crate) async fn start_submission<F: Future>(
 pub(crate) fn configuration_revision(
     rules: &[ModelCompactionRule], sources: &[crate::model::SourceRuntime],
     policies: &[crate::model_policy::ModelPolicy], mode: &str, fixed: Option<&str>,
-    client_source_ids: &model_policy::ClientSourceIds,
 ) -> String {
     let mut sources: Vec<_> = sources.iter().map(|runtime| {
         let source = &runtime.source;
@@ -86,7 +85,7 @@ pub(crate) fn configuration_revision(
     sources.sort_unstable_by(|left, right| left.0.cmp(right.0));
     let mut policies: Vec<_> = policies.iter().collect();
     policies.sort_unstable_by(|left, right| left.model.cmp(&right.model));
-    let snapshot = json!({"rules":crate::compaction::revision(rules),"sources":sources,"policies":policies,"mode":mode,"fixed":fixed,"client_source_ids":client_source_ids});
+    let snapshot = json!({"rules":crate::compaction::revision(rules),"sources":sources,"policies":policies,"mode":mode,"fixed":fixed});
     format!("{:x}", Sha256::digest(serde_json::to_vec(&snapshot).expect("JSON catalog configuration")))
 }
 
@@ -381,7 +380,6 @@ struct CatalogCandidates {
     policies: Arc<[model_policy::ModelPolicy]>,
     rules: Arc<[ModelCompactionRule]>,
     metadata: Arc<[Value]>,
-    client_source_ids: Arc<model_policy::ClientSourceIds>,
     discovery_failed: bool,
 }
 
@@ -394,7 +392,7 @@ impl CatalogSource {
 
 impl CatalogCandidates {
     fn names_for(&self, client: ClientKind) -> BTreeSet<&str> {
-        let sources = || self.sources.iter().filter(|source| self.client_source_ids.allows(client, &source.id));
+        let sources = || self.sources.iter().filter(|source| crate::remote::source_allowed(&source.id));
         let mut names = BTreeSet::new();
         for source in sources() {
             names.extend(source.models.iter().map(String::as_str));
@@ -411,19 +409,19 @@ impl CatalogCandidates {
     }
 }
 
-async fn collect_catalog_candidates(state: &Arc<AppState>, clients: &[ClientKind]) -> CatalogCandidates {
-    let (mut sources, policies, rules, client_source_ids) = {
+async fn collect_catalog_candidates(state: &Arc<AppState>) -> CatalogCandidates {
+    let (mut sources, policies, rules) = {
         let _sync = state.routing_sync.lock().await;
         let settings = state.settings.read().await;
         let sources: Vec<CatalogSource> = state.sources.read().await.iter().filter(|runtime| {
             runtime.source.enabled
-                && clients.iter().any(|&client| settings.client_source_ids.allows(client, &runtime.source.id))
+                && crate::remote::source_allowed(&runtime.source.id)
                 && (settings.mode != "fixed" || settings.fixed_source_id.as_ref() == Some(&runtime.source.id))
         }).map(|runtime| CatalogSource {
             id: runtime.source.id.clone(), kind: runtime.source.kind.clone(), models: runtime.source.models.clone(),
             unrestricted_models: runtime.source.models.is_empty(),
         }).collect();
-        (sources, state.model_policies.read().await.clone(), state.model_compaction.read().await.clone(), settings.client_source_ids.clone())
+        (sources, state.model_policies.read().await.clone(), state.model_compaction.read().await.clone())
     };
     let metadata = metadata(state).await;
     // Reuse the existing on-demand discovery for uncached API sources. Its result
@@ -437,7 +435,7 @@ async fn collect_catalog_candidates(state: &Arc<AppState>, clients: &[ClientKind
         let guard = state.routing_sync.lock().await;
         let allowed = {
             let settings = state.settings.read().await;
-            clients.iter().any(|&client| settings.client_source_ids.allows(client, &id))
+            crate::remote::source_allowed(&id)
                 && (settings.mode != "fixed" || settings.fixed_source_id.as_deref() == Some(id.as_str()))
         };
         if !allowed { return (index, None); }
@@ -460,7 +458,7 @@ async fn collect_catalog_candidates(state: &Arc<AppState>, clients: &[ClientKind
     }
     drop(queries);
     CatalogCandidates {
-        sources, policies, rules, metadata, client_source_ids,
+        sources, policies, rules, metadata,
         discovery_failed: requested != 0 && !discovery_succeeded,
     }
 }
@@ -470,7 +468,7 @@ pub(crate) async fn load_for_user(
     client: ClientKind,
     user_id: Option<&str>,
 ) -> anyhow::Result<Catalog> {
-    let candidates = collect_catalog_candidates(state, &[client]).await;
+    let candidates = collect_catalog_candidates(state).await;
     let mut names: BTreeSet<String> = candidates.names_for(client).into_iter().map(str::to_owned).collect();
     let CatalogCandidates { sources, policies, rules, metadata, discovery_failed, .. } = candidates;
     if names.is_empty() && discovery_failed {
@@ -491,7 +489,7 @@ pub async fn enabled_models_for_user(
     user_id: Option<&str>,
 ) -> anyhow::Result<Vec<Value>> {
     let non_image_clients = [ClientKind::Codex, ClientKind::Omp, ClientKind::Chatbot];
-    let candidates = collect_catalog_candidates(state, &non_image_clients).await;
+    let candidates = collect_catalog_candidates(state).await;
     let user_rules = user_id.map(|uid| state.users.model_rules(uid)).transpose()?.unwrap_or_default();
     let mut names = BTreeMap::<&str, Vec<ClientKind>>::new();
     for client in non_image_clients {
@@ -789,26 +787,23 @@ mod tests {
             "id":id,"name":id,"kind":"api","base_url":format!("http://{addr}/{id}"),
             "enabled":true,"priority":1,"proxy":{"mode":"direct"},"secret":{"api_key":"fixture"}
         })).collect();
-        let mut config = json!({"sources":sources});
-        crate::management::dispatch(&state, "sync", config.clone()).await.unwrap();
+        crate::management::dispatch(&state, "sync", json!({"sources":sources})).await.unwrap();
         let revision = budgets_revision(&state).await;
-        config["client_source_ids"] = json!({"codex":["a"], "omp":["b"], "chatbot":[]});
-        crate::management::dispatch(&state, "sync", config).await.unwrap();
-        assert_ne!(budgets_revision(&state).await, revision);
-        let catalog = load_for_user(&state, ClientKind::Omp, None).await.unwrap().models();
-        assert_eq!(catalog.len(), 1);
-        assert_eq!(catalog[0]["id"], "b-model");
-        assert_eq!(*calls.lock().unwrap(), ["b"]);
-        calls.lock().unwrap().clear();
-        let entries = enabled_models_for_user(&state, None).await.unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["id"], "a-model");
-        assert_eq!(entries[0]["allowed_clients"], json!(["codex"]));
-        assert_eq!(entries[1]["id"], "b-model");
-        assert_eq!(entries[1]["allowed_clients"], json!(["omp"]));
-        let mut calls = calls.lock().unwrap();
-        calls.sort();
-        assert_eq!(*calls, ["a", "b"]);
+        crate::remote::prepare_test_key(&state, "reader");
+        state.remote.set_source_ids("reader", Some(["b".into()].into())).unwrap();
+        crate::remote::with_source_key(state.clone(), "reader".into(), async {
+            assert_ne!(budgets_revision(&state).await, revision);
+            let catalog = load_for_user(&state, ClientKind::Omp, None).await.unwrap().models();
+            assert_eq!(catalog.len(), 1);
+            assert_eq!(catalog[0]["id"], "b-model");
+            assert_eq!(*calls.lock().unwrap(), ["b"]);
+            calls.lock().unwrap().clear();
+            let entries = enabled_models_for_user(&state, None).await.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["id"], "b-model");
+            assert_eq!(entries[0]["allowed_clients"], json!(["codex","omp","chatbot"]));
+            assert_eq!(*calls.lock().unwrap(), ["b"]);
+        }).await;
         task.abort();
     }
 }

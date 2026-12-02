@@ -29,6 +29,39 @@ import SwiftUI
         guard generation == management.targetGeneration, management.remoteSelected else { throw CancellationError() }
         return result
     }
+
+    var canEditKeySources: Bool {
+        current && management.userSnapshot?.user.showSources == true
+            && management.capabilities.contains("apikey.sources.get")
+            && management.capabilities.contains("apikey.sources.save")
+    }
+
+    func keySources(for id: UUID) async throws -> RemoteKeySources {
+        guard canEditKeySources else { throw CancellationError() }
+        let result = try await call("apikey.sources.get", ["id": .string(id.uuidString.lowercased())])
+        guard canEditKeySources else { throw CancellationError() }
+        return try remoteConsoleDecode(RemoteKeySources.self, result)
+    }
+
+    func saveKeySources(_ ids: Set<String>?, for id: UUID) async throws {
+        guard canEditKeySources else { throw CancellationError() }
+        let result = try await call("apikey.sources.save", [
+            "id": .string(id.uuidString.lowercased()),
+            "allowed_source_ids": ids.map { .array($0.map(JSONValue.string)) } ?? .null,
+        ])
+        guard canEditKeySources else { throw CancellationError() }
+        guard result["saved"].bool == true else { throw RemoteConsoleError.invalid }
+    }
+}
+
+struct RemoteKeySources: Decodable {
+    struct Source: Decodable, Identifiable { let id: String; let name: String }
+    let allowedSourceIDs: Set<String>?
+    let sources: [Source]
+
+    enum CodingKeys: String, CodingKey {
+        case allowedSourceIDs = "allowed_source_ids", sources
+    }
 }
 
 struct RemoteGatewayConsole: View {
@@ -82,8 +115,9 @@ struct RemoteGatewayConsole: View {
                         case .overview: RemoteConsoleOverview(target: target)
                         case .models: RemoteConsoleModels(target: target, refreshID: modelRefreshID)
                         case .connections:
-                            if management.capabilities.contains("apikey.list") { RemoteConsoleAPIKeys(target: target) }
-                            else { RemoteConsoleDevices(target: target) }
+                            if management.capabilities.contains("apikey.list") {
+                                RemoteConsoleAPIKeys(target: target, canEditSources: target.canEditKeySources)
+                            } else { RemoteConsoleDevices(target: target) }
                         case .usage: RemoteConsoleUsage(target: target)
                         case .sources, .general: EmptyView()
                         }

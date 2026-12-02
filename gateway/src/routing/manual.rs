@@ -2,7 +2,7 @@
 use crate::{
     affinity::AffinityStore,
     model::{AppState, Source, SourceRuntime},
-    model_policy::{self, ClientKind, ClientSourceIds, ModelPolicy},
+    model_policy::{self, ClientKind, ModelPolicy},
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -87,15 +87,12 @@ impl ManualRouting {
 
     fn claim(
         &self,
-        client: ClientKind,
-        client_sources: &ClientSourceIds,
         model: &str,
         sources: &[SourceRuntime],
         policies: &[ModelPolicy],
     ) -> Option<Trial> {
         let mut pending = self.pending.lock().ok()?;
         let trial = pending.as_mut()?;
-        if !client_sources.allows(client, &trial.source_id) { return None; }
         let source = &sources
             .iter()
             .find(|r| r.source.id == trial.source_id)?
@@ -110,13 +107,12 @@ impl ManualRouting {
     }
 }
 
-pub(crate) async fn claim(state: &Arc<AppState>, client: ClientKind, model: &str) -> Option<Trial> {
+pub(crate) async fn claim(state: &Arc<AppState>, _client: ClientKind, model: &str) -> Option<Trial> {
     let _routing_sync = state.routing_sync.lock().await;
-    let client_sources = state.settings.read().await.client_source_ids.clone();
     let policies = state.model_policies.read().await.clone();
     let sources = state.sources.read().await;
     state.manual_routing.refresh(&sources, &state.affinity);
-    state.manual_routing.claim(client, &client_sources, model, &sources, &policies)
+    state.manual_routing.claim(model, &sources, &policies)
 }
 
 pub(crate) async fn handle(state: &Arc<AppState>, op: &str, payload: Value) -> Result<Value> {
@@ -191,11 +187,10 @@ pub(crate) async fn handle(state: &Arc<AppState>, op: &str, payload: Value) -> R
 
 pub(crate) async fn source_for_trial(
     state: &Arc<AppState>,
-    client: ClientKind,
+    _client: ClientKind,
     trial: &Trial,
     model: &str,
 ) -> Option<Source> {
-    if !state.settings.read().await.client_source_ids.allows(client, &trial.source_id) { return None; }
     let policies = state.model_policies.read().await.clone();
     let sources = state.sources.read().await;
     sources
@@ -214,12 +209,11 @@ pub(crate) async fn source_for_trial(
 
 pub(crate) async fn reserve(
     state: &Arc<AppState>,
-    client: ClientKind,
+    _client: ClientKind,
     source: &Source,
     session: Option<&str>,
     model: &str,
 ) -> Option<crate::affinity::RouteLease> {
-    if !state.settings.read().await.client_source_ids.allows(client, &source.id) { return None; }
     let policies = state.model_policies.read().await.clone();
     let sources = state.sources.read().await;
     let runtime = sources.iter().find(|r| {

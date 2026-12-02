@@ -524,7 +524,7 @@ async fn official_priority_selection_rate_limit_fallback_and_capacity_reservatio
                     let state = revoke.lock().unwrap().take();
                     if let Some(state) = state {
                         let _guard = state.routing_sync.lock().await;
-                        state.settings.write().await.client_source_ids = serde_json::from_value(json!({"images":["fast"]})).unwrap();
+                        state.remote.set_source_ids("image-key", Some(["fast".into()].into())).unwrap();
                     }
                     return StatusCode::TOO_MANY_REQUESTS.into_response();
                 }
@@ -539,13 +539,14 @@ async fn official_priority_selection_rate_limit_fallback_and_capacity_reservatio
     fast.account_id = Some("fast".into());
     fast.priority = 0;
     state.sources.write().await.push(SourceRuntime::new(fast));
+    crate::remote::prepare_test_key(&state, "image-key");
     let run = || {
-        images::router(state.clone()).oneshot(request(
+        crate::remote::with_source_key(state.clone(), "image-key".into(), images::router(state.clone()).oneshot(request(
             port,
             &key,
             "/v1/images/generations",
             Some(json!({"prompt":"x"})),
-        ))
+        )))
     };
     assert_eq!(run().await.unwrap().status(), 200);
     assert_eq!(calls.lock().unwrap().as_slice(), ["fast"]);
@@ -566,7 +567,7 @@ async fn official_priority_selection_rate_limit_fallback_and_capacity_reservatio
     assert_eq!(run().await.unwrap().status(), 503);
     assert_eq!(calls.lock().unwrap().len(), start + 1);
     state.images.settings.lock().unwrap().source_id = None;
-    state.settings.write().await.client_source_ids = Default::default();
+    state.remote.set_source_ids("image-key", None).unwrap();
     state.sources.write().await[1].source.enabled = false;
     state.sources.write().await[0].quota =
         json!({"windows":[{"name":"primary","used_percent":95}]});
@@ -866,14 +867,15 @@ async fn native_images_share_validation_switch_selection_and_isolated_rate_limit
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
     *state.model_policies.write().await = Arc::from([]);
-    state.settings.write().await.client_source_ids = serde_json::from_value(json!({"omp":[]})).unwrap();
-    let blocked = router.clone().oneshot(request(port, &key, "/omp/v1/responses", Some(body.clone()))).await.unwrap();
+    crate::remote::prepare_test_key(&state, "omp-key");
+    state.remote.set_source_ids("omp-key", Some(Default::default())).unwrap();
+    let blocked = crate::remote::with_source_key(state.clone(), "omp-key".into(),
+        router.clone().oneshot(request(port, &key, "/omp/v1/responses", Some(body.clone())))).await.unwrap();
     assert_eq!(blocked.status(), 503);
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    let entries = crate::model_catalog::enabled_models_for_user(&state, None).await.unwrap();
-    let image = entries.iter().find(|entry| entry["id"] == images::MODEL).unwrap();
-    assert_eq!(image["allowed_clients"], json!(["images"]));
-    state.settings.write().await.client_source_ids = serde_json::from_value(json!({"images":[]})).unwrap();
+    let entries = crate::remote::with_source_key(state.clone(), "omp-key".into(),
+        crate::model_catalog::enabled_models_for_user(&state, None)).await.unwrap();
+    assert!(!entries.iter().any(|entry| entry["id"] == images::MODEL));
     let limited = router.clone().oneshot(request(port, &key, "/omp/v1/responses", Some(body.clone()))).await.unwrap();
     assert_eq!(limited.status(), 429);
     assert_eq!(calls.load(Ordering::Relaxed), 1);

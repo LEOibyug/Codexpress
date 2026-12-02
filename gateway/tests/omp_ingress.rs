@@ -361,26 +361,26 @@ async fn compaction_rejections_are_scoped_to_the_requested_protocol() {
     let mut other = source_fixture::api_source("other", "Other", &base, "other-key");
     other.priority = -1;
     state.sources.write().await.push(SourceRuntime::new(other));
-    state.settings.write().await.client_source_ids = serde_json::from_value(json!({
-        "omp":["protocol"], "codex":[], "chatbot":[]
-    })).unwrap();
-    let key = state.chatbot.key().unwrap()["key"].as_str().unwrap().to_owned();
-    let identity = state.sources.read().await[0].source.identity();
-    let router = chatbot::router(state.clone());
+    let device = state.remote.prepare(serde_json::from_value(json!({"id":"omp","name":"OMP","host":"localhost","config":""})).unwrap()).unwrap();
+    let key = device["key"].as_str().unwrap();
+    state.remote.set_source_ids("omp", Some(["protocol".into()].into())).unwrap();
+    state.sources.write().await[0].source.remote_compaction_v2 = Some(true);
+    let router = codexpress_gateway::remote::verified_device_router(state.clone());
+    let authorized = |builder: axum::http::request::Builder| builder
+        .extension(codexpress_gateway::remote::RemoteIngress { peer_id: "omp".into() })
+        .header("host", "localhost:17863").header("authorization", format!("Bearer {key}"));
     for (path, input, supported) in [
-        ("/omp/v1/responses/compact", json!([{"role":"user","content":"keep history"}]), Value::Null),
+        ("/omp/v1/responses/compact", json!([{"role":"user","content":"keep history"}]), json!(true)),
         ("/omp/v1/responses", json!([{"role":"user","content":"keep history"},{"type":"compaction_trigger"}]), json!(false)),
         ("/omp/v1/codex/responses", json!([{"role":"user","content":"keep history"},{"type":"compaction_trigger"}]), json!(false)),
         ("/omp/v1/codex/responses/compact", json!([{"role":"user","content":"keep history"}]), json!(false)),
     ] {
-        let response = router.clone().oneshot(Request::builder().method("POST").uri(path)
-            .header("host", "127.0.0.1:17865").header("authorization", format!("Bearer {key}"))
+        let response = router.clone().oneshot(authorized(Request::builder().method("POST").uri(path))
             .body(Body::from(json!({"model":"m","input":input,"stream":true}).to_string())).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let error: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
         assert_eq!(error["error"]["code"], "unsupported_compaction");
-        let response = router.clone().oneshot(Request::builder().uri("/omp/v1/capabilities?model=m")
-            .header("host", "127.0.0.1:17865").header("authorization", format!("Bearer {key}"))
+        let response = router.clone().oneshot(authorized(Request::builder().uri("/omp/v1/capabilities?model=m"))
             .body(Body::empty()).unwrap()).await.unwrap();
         let capability: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
         assert_eq!(capability["source_id"], "protocol");
@@ -388,32 +388,27 @@ async fn compaction_rejections_are_scoped_to_the_requested_protocol() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1, "known V2 rejection must not reach upstream again");
     state.sources.write().await[0].source.secret = json!({"api_key":"changed-protocol-key"});
-    let response = router.clone().oneshot(Request::builder().method("POST").uri("/omp/v1/codex/responses")
-        .header("host", "127.0.0.1:17865").header("authorization", format!("Bearer {key}"))
+    let response = router.clone().oneshot(authorized(Request::builder().method("POST").uri("/omp/v1/codex/responses"))
         .body(Body::from(json!({"model":"m","input":[{"type":"compaction_trigger"}]}).to_string())).unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_ne!(response.headers()["x-codexpress-source-identity"], identity);
     to_bytes(response.into_body(), 8192).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2, "changed source identity must relearn support");
     state.sources.write().await[0].source.secret = json!({"api_key":"temporary-key"});
     state.settings.write().await.upstream_attempts = 1;
     state.settings.write().await.upstream_retry_delay_seconds = 0;
     for expected in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::TOO_MANY_REQUESTS, StatusCode::OK] {
-        let response = router.clone().oneshot(Request::builder().method("POST").uri("/omp/v1/codex/responses")
-            .header("host", "127.0.0.1:17865").header("authorization", format!("Bearer {key}"))
+        let response = router.clone().oneshot(authorized(Request::builder().method("POST").uri("/omp/v1/codex/responses"))
             .body(Body::from(json!({"model":"m","input":[{"type":"compaction_trigger"}]}).to_string())).unwrap()).await.unwrap();
         assert_eq!(response.status(), expected);
         to_bytes(response.into_body(), 8192).await.unwrap();
-        let response = router.clone().oneshot(Request::builder().uri("/omp/v1/capabilities?model=m")
-            .header("host", "127.0.0.1:17865").header("authorization", format!("Bearer {key}"))
+        let response = router.clone().oneshot(authorized(Request::builder().uri("/omp/v1/capabilities?model=m"))
             .body(Body::empty()).unwrap()).await.unwrap();
         let capability: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
-        assert_eq!(capability["remote_compaction_v2"], Value::Null);
+        assert_eq!(capability["remote_compaction_v2"], true);
     }
     assert_eq!(temporary_calls.load(Ordering::SeqCst), 3);
-    state.settings.write().await.client_source_ids = serde_json::from_value(json!({"omp":[]})).unwrap();
-    let response = router.oneshot(Request::builder().uri("/omp/v1/capabilities?model=m")
-        .header("host", "127.0.0.1:17865").header("authorization", format!("Bearer {key}"))
+    state.remote.set_source_ids("omp", Some(Default::default())).unwrap();
+    let response = router.oneshot(authorized(Request::builder().uri("/omp/v1/capabilities?model=m"))
         .body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let capability: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();

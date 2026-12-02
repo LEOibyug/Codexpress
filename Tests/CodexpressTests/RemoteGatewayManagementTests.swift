@@ -17,6 +17,7 @@ final class RemoteGatewayManagementTests: XCTestCase {
         userName: String = "张三",
         activeRequests: Int = 1,
         quotaExceeded: String? = nil,
+        showSources: Bool = false,
         capabilities: [String] = ["user.status", "device.list", "device.issue", "device.revoke", "usage.analytics", "usage.requests", "usage.detail"]
     ) -> Reply {
         let caps = capabilities.map { "\"\($0)\"" }.joined(separator: ",")
@@ -32,6 +33,7 @@ final class RemoteGatewayManagementTests: XCTestCase {
             "id": "\(userID)",
             "name": "\(userName)",
             "enabled": true,
+            "show_sources": \(showSources),
             "expires_at": null,
             "expired": false,
             "limits": {
@@ -224,6 +226,54 @@ final class RemoteGatewayManagementTests: XCTestCase {
         } catch {
             XCTAssertEqual(peer.requests.count, count)
         }
+    }
+
+    func testKeySourceEditorUsesKeyIDAndPreservesUnrestrictedAndEmptyScopes() async throws {
+        let dir = try directory(), peer = Peer(), manager = peer.manager(dir)
+        let capabilities = ["apikey.list", "apikey.sources.get", "apikey.sources.save"]
+        let bundle = Reply(#"{"instance_id":"server-one","user_id":"user-1","keys":[]}"#)
+        peer.replies = [Self.statusReply(showSources: true, capabilities: capabilities), bundle]
+        let connected = await manager.connect(url: "https://gateway.example", token: "cxu-fixture-user")
+        XCTAssertTrue(connected)
+        let target = RemoteUserTarget(manager, try XCTUnwrap(manager.userSnapshot))
+        func payload(_ operation: String) throws -> JSONValue {
+            let request = try XCTUnwrap(peer.requests.last)
+            XCTAssertEqual(request.url?.path, "/user/v1/operations/\(operation)")
+            return try JSONDecoder().decode(JSONValue.self, from: XCTUnwrap(request.httpBody))["payload"]
+        }
+
+        let cases: [(String, Set<String>?, JSONValue)] = [
+            ("null", nil, .null), ("[]", [], .array([])), (#"["s1"]"#, ["s1"], .array([.string("s1")])),
+        ]
+        for (encoded, ids, wire) in cases {
+            let key = UUID(), id = JSONValue.string(key.uuidString.lowercased())
+            peer.replies = [Reply(#"{"allowed_source_ids":\#(encoded),"sources":[{"id":"s1","name":"工作账号"}]}"#), Reply(#"{"saved":true}"#)]
+            let scope = try await target.keySources(for: key)
+            XCTAssertEqual(scope.allowedSourceIDs, ids)
+            XCTAssertEqual(scope.sources.map(\.name), ["工作账号"])
+            XCTAssertEqual(try payload("apikey.sources.get"), .object(["id": id]))
+            try await target.saveKeySources(ids, for: key)
+            XCTAssertEqual(try payload("apikey.sources.save"), .object(["id": id, "allowed_source_ids": wire]))
+        }
+
+        // A status refresh can withdraw visibility while an editor is waiting for its source list.
+        peer.replies = [Reply(#"{"allowed_source_ids":[],"sources":[{"id":"s1","name":"工作账号"}]}"#),
+                        Self.statusReply(showSources: false, capabilities: capabilities), bundle]
+        peer.beforeReply = { _ in
+            peer.beforeReply = nil
+            await manager.refresh()
+        }
+        do {
+            _ = try await target.keySources(for: UUID())
+            XCTFail("来源可见性已撤销，不应再展示延迟返回的列表")
+        } catch is CancellationError {}
+        XCTAssertFalse(target.canEditKeySources)
+        let count = peer.requests.count
+        do {
+            try await target.saveKeySources(nil, for: UUID())
+            XCTFail("不可见时不应修改密钥范围")
+        } catch is CancellationError {}
+        XCTAssertEqual(peer.requests.count, count)
     }
 
     func testRejectsNonUserTokensAndFlagsLegacyAdminProfileWithoutNetworkCall() async throws {

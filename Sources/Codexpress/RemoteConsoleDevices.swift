@@ -4,14 +4,17 @@ import SwiftUI
 @MainActor
 struct RemoteConsoleAPIKeys: View {
     let target: RemoteUserTarget
+    let canEditSources: Bool
     @State private var purpose: RemoteIngressPurpose = .codex
     @State private var keys: [KeyLabel] = []
     @State private var name = ""
     @State private var revocation: KeyLabel?
+    @State private var sourceEditor: SourceEditorKey?
     @State private var busy = false
     @State private var message: String?
 
     private struct KeyLabel: Identifiable, Decodable { let id: String; let name: String }
+    private struct SourceEditorKey: Identifiable { let id: UUID; let name: String }
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
@@ -45,6 +48,10 @@ struct RemoteConsoleAPIKeys: View {
                                 message = "已复制密钥，60 秒后清除。"
                             }
                         }
+                        if canEditSources, let id = UUID(uuidString: key.id) {
+                            Button("来源范围…") { sourceEditor = SourceEditorKey(id: id, name: key.name) }
+                                .accessibilityIdentifier("api-key-sources-\(key.id)")
+                        }
                         Button("撤销…", role: .destructive) { revocation = key }
                     }.disabled(busy)
                 }
@@ -65,6 +72,12 @@ struct RemoteConsoleAPIKeys: View {
             }
         }
         .onAppear { run { try await reload() } }
+        .onChange(of: canEditSources) { _, allowed in if !allowed { sourceEditor = nil } }
+        .sheet(item: $sourceEditor) { key in
+            if canEditSources {
+                RemoteKeySourceEditor(target: target, keyID: key.id, name: key.name).id(key.id)
+            }
+        }
         .alert("撤销 API 密钥？", isPresented: Binding(get: { revocation != nil }, set: { if !$0 { revocation = nil } }), presenting: revocation) { key in
             Button("取消", role: .cancel) {}
             Button("撤销", role: .destructive) {
@@ -91,6 +104,92 @@ struct RemoteConsoleAPIKeys: View {
             catch {
                 guard target.current else { return }
                 message = (error as? LocalizedError)?.errorDescription ?? "操作未确认，请刷新密钥列表。"
+            }
+        }
+    }
+}
+
+@MainActor
+private struct RemoteKeySourceEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let target: RemoteUserTarget
+    let keyID: UUID
+    let name: String
+    @State private var scope: RemoteKeySources?
+    @State private var limited = false
+    @State private var selected = Set<String>()
+    @State private var hasUnavailableSources = false
+    @State private var saveTask: Task<Void, Never>?
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("「\(name)」的来源范围").font(AppTypography.sectionTitle)
+            if let scope {
+                Picker("来源范围", selection: $limited) {
+                    Text("不限来源").tag(false)
+                    Text("仅选定来源").tag(true)
+                }.pickerStyle(.segmented).labelsHidden()
+                if limited {
+                    if !scope.sources.isEmpty {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                ForEach(scope.sources) { source in
+                                    Toggle(source.name, isOn: Binding(
+                                        get: { selected.contains(source.id) },
+                                        set: { if $0 { selected.insert(source.id) } else { selected.remove(source.id) } }
+                                    ))
+                                }
+                            }.padding(2)
+                        }.frame(maxHeight: 210)
+                    } else {
+                        Text("当前没有可选来源。").foregroundStyle(.secondary)
+                    }
+                    if selected.isEmpty { InfoNote(text: "未选来源：此密钥不能使用任何来源。", color: .orange) }
+                    if hasUnavailableSources { Text("已失效的来源将在保存时移除。").foregroundStyle(.secondary) }
+                }
+                Text("来源范围只筛选此密钥可用的来源，不改变模型原有的来源优先级。")
+                    .font(AppTypography.caption).foregroundStyle(.secondary)
+            } else if error == nil {
+                ProgressView("正在读取来源…")
+            }
+            if let error { InfoNote(text: error, color: .orange) }
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel) { dismiss() }
+                Button(saveTask == nil ? "保存" : "保存中…") { save() }
+                    .keyboardShortcut(.defaultAction).disabled(scope == nil)
+            }
+        }
+        .padding(20).frame(width: 400)
+        .disabled(saveTask != nil).interactiveDismissDisabled(saveTask != nil)
+        .task {
+            do {
+                let loaded = try await target.keySources(for: keyID)
+                limited = loaded.allowedSourceIDs != nil
+                if let ids = loaded.allowedSourceIDs {
+                    selected = ids.intersection(loaded.sources.map(\.id))
+                    hasUnavailableSources = selected.count != ids.count
+                }
+                scope = loaded
+            } catch is CancellationError {} catch {
+                self.error = "未能读取此密钥的来源范围，请关闭后刷新重试。"
+            }
+        }
+        .onDisappear { saveTask?.cancel() }
+    }
+
+    private func save() {
+        guard scope != nil, saveTask == nil else { return }
+        let ids = limited ? selected : nil
+        error = nil
+        saveTask = Task {
+            defer { saveTask = nil }
+            do {
+                try await target.saveKeySources(ids, for: keyID)
+                dismiss()
+            } catch is CancellationError {} catch {
+                self.error = "未能确认保存结果，请关闭并重新打开来源范围以核对。"
             }
         }
     }

@@ -49,7 +49,13 @@ pub(crate) async fn budgets_revision_for_user(state: &Arc<AppState>, user_id: Op
     let images = crate::images::gateway_settings(state)
         .map(|settings| format!("{:x}", Sha256::digest(settings.to_string())))
         .unwrap_or_default();
-    let base = format!("{}:{}:{images}", *state.model_compaction_revision.read().await, catalog.revision);
+    let mut base = format!("{}:{}:{images}", *state.model_compaction_revision.read().await, catalog.revision);
+    if let Some(ids) = crate::remote::scoped_source_ids() {
+        use std::fmt::Write;
+        let mut hash = Sha256::new();
+        for id in ids.iter() { hash.update(id.as_bytes()); hash.update([0]); }
+        write!(base, ":{:x}", hash.finalize()).expect("writing to string");
+    }
     let user_rev = user_id
         .map(|uid| state.users.model_rules_revision(uid))
         .unwrap_or_default();

@@ -142,14 +142,12 @@ pub(crate) async fn discoverable_for_user(
     let _sync = state.routing_sync.lock().await;
     let Ok(settings) = state.images.settings() else { return false; };
     if !settings.enabled { return false; }
-    let routing = state.settings.read().await;
     let policies = state.model_policies.read().await;
     if !crate::model_policy::client_allowed(&policies, MODEL, client) { return false; }
     state.sources.read().await.iter().any(|runtime| {
         let source = &runtime.source;
         source.enabled && source.kind == "official"
             && settings.source_id.as_ref().is_none_or(|id| id == &source.id)
-            && routing.client_source_ids.allows(client, &source.id)
             && crate::model_policy::source_allowed(&policies, MODEL, &source.id)
     })
 }
@@ -347,16 +345,14 @@ fn source_available(runtime: &SourceRuntime) -> bool {
             || matches!(runtime.health.as_str(), "cooldown" | "proxy_error")
                 && runtime.cooldown_until.is_some_and(|until| until <= now()))
 }
-async fn candidates(state: &Arc<AppState>, client: ClientKind) -> Vec<Source> {
+async fn candidates(state: &Arc<AppState>) -> Vec<Source> {
     let _sync = state.routing_sync.lock().await;
-    let routing = state.settings.read().await;
     let selected = state.images.settings().ok().and_then(|s| s.source_id);
     let policies = state.model_policies.read().await;
     let sources = state.sources.read().await;
     let mut candidates: Vec<_> = sources
         .iter()
         .filter(|r| source_available(r) && selected.as_ref().is_none_or(|id| *id == r.source.id)
-            && routing.client_source_ids.allows(client, &r.source.id)
             && crate::model_policy::source_allowed(&policies, MODEL, &r.source.id))
         .map(|r| r.source.clone())
         .collect();
@@ -523,13 +519,13 @@ async fn execute(
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut rate_limited_accounts = HashSet::new();
     state.quota_recovery.wait_idle().await;
-    'candidates: for candidate in candidates(&state, client_kind).await {
+    'candidates: for candidate in candidates(&state).await {
         if rate_limited_accounts.contains(&candidate.identity()) {
             continue;
         }
         // A preceding account can have been rate-limited while the whitelist changed.
         let guard = state.routing_sync.lock().await;
-        if !state.settings.read().await.client_source_ids.allows(client_kind, &candidate.id) { continue; }
+        if !crate::remote::source_allowed(&candidate.id) { continue; }
         let refresh = crate::official::ensure_access(&state, &candidate.id);
         let source = match crate::model_catalog::start_submission(guard, refresh).await {
             Ok(s) if s.identity() == candidate.identity() => s,
@@ -638,10 +634,8 @@ async fn execute(
                 _ => return error(StatusCode::SERVICE_UNAVAILABLE, "图片生成功能已关闭"),
             };
             let policies = state.model_policies.read().await;
-            let routing = state.settings.read().await;
             let sources = state.sources.read().await;
             let still_selected = crate::model_policy::source_allowed(&policies, MODEL, &source.id)
-                && routing.client_source_ids.allows(client_kind, &source.id)
                 && settings.source_id.as_ref().is_none_or(|id| id == &source.id)
                 && sources.iter().any(|runtime| {
                     source_available(runtime) && runtime.source.id == source.id

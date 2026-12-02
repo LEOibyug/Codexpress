@@ -2,7 +2,7 @@ use crate::model::{AppState, Source};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::{BTreeMap, BTreeSet, HashSet}, sync::Arc};
+use std::{collections::HashSet, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -11,30 +11,6 @@ pub enum ClientKind {
     Omp,
     Chatbot,
     Images,
-}
-
-/// Missing client: unrestricted. Present but empty: no sources. Set order is never routing order.
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ClientSourceIds(BTreeMap<ClientKind, BTreeSet<String>>);
-
-impl ClientSourceIds {
-    pub fn allows(&self, client: ClientKind, source_id: &str) -> bool {
-        self.0.get(&client).is_none_or(|ids| ids.contains(source_id))
-    }
-
-    pub fn validate_sources(&self, sources: &HashSet<String>) -> Result<()> {
-        if self.0.values().flatten().any(|id| !sources.contains(id)) {
-            bail!("接入端指定的来源不存在");
-        }
-        Ok(())
-    }
-
-    pub fn retain_sources(&mut self, sources: &HashSet<String>) {
-        for ids in self.0.values_mut() {
-            ids.retain(|id| sources.contains(id));
-        }
-    }
 }
 
 fn default_clients() -> Vec<ClientKind> {
@@ -85,7 +61,7 @@ pub fn policy<'a>(policies: &'a [ModelPolicy], model: &str) -> Option<&'a ModelP
 }
 
 pub fn source_allowed(policies: &[ModelPolicy], model: &str, source_id: &str) -> bool {
-    policy(policies, model)
+    crate::remote::source_allowed(source_id) && policy(policies, model)
         .and_then(|policy| policy.source_ids.as_ref())
         .is_none_or(|ids| ids.iter().any(|id| id == source_id))
 }

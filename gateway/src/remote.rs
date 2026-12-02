@@ -13,8 +13,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashSet},
+    future::Future,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex},
 };
 use toml_edit::{value, DocumentMut, Item, Table};
 
@@ -119,6 +122,8 @@ struct Peer {
     accepted_hosts: Vec<String>,
     #[serde(default)]
     port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allowed_source_ids: Option<Arc<BTreeSet<String>>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Settings {
@@ -152,8 +157,50 @@ pub(crate) fn public_user(extensions: &http::Extensions) -> Option<&crate::users
     extensions.get::<PublicDevice>()?;
     extensions.get::<crate::users::UserIngress>()
 }
+// Dispatch and retry futures run in the verified request's task. Read the
+// current policy at selection and submission, not just at authentication.
+struct SourceKey {
+    state: Arc<AppState>,
+    peer_id: String,
+    cached: RefCell<Option<(u64, Option<Arc<BTreeSet<String>>>)>>,
+}
+
+impl SourceKey {
+    fn read<T>(&self, f: impl FnOnce(&Option<Arc<BTreeSet<String>>>) -> T) -> T {
+        let remote = &self.state.remote;
+        let revision = remote.revision.load(Ordering::Acquire);
+        let mut cache = self.cached.borrow_mut();
+        if let Some((seen, ids)) = cache.as_ref() {
+            if *seen == revision { return f(ids); }
+        }
+        // Never widen the scope on revocation or unreadable private state.
+        let ids = remote.source_ids(&self.peer_id).unwrap_or_else(|_| Some(Default::default()));
+        f(&cache.insert((revision, ids)).1)
+    }
+}
+
+tokio::task_local! { static SOURCE_KEY: SourceKey; }
+
+pub(crate) async fn with_source_key<F: Future>(state: Arc<AppState>, peer_id: String, future: F) -> F::Output {
+    SOURCE_KEY.scope(SourceKey { state, peer_id, cached: RefCell::new(None) }, future).await
+}
+
+pub(crate) fn scoped_source_ids() -> Option<Arc<BTreeSet<String>>> {
+    SOURCE_KEY.try_with(|key| key.read(Clone::clone)).ok().flatten()
+}
+
+pub(crate) fn source_allowed(id: &str) -> bool {
+    SOURCE_KEY.try_with(|key| key.read(|ids| ids.as_ref().is_none_or(|ids| ids.contains(id)))).unwrap_or(true)
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_test_key(state: &AppState, id: &str) {
+    state.remote.prepare(serde_json::from_value(json!({"id":id,"name":id,"host":"localhost","config":""})).unwrap()).unwrap();
+}
+
 pub struct RemoteAccess {
     settings: Mutex<Settings>,
+    revision: AtomicU64,
     path: PathBuf,
 }
 impl RemoteAccess {
@@ -173,6 +220,7 @@ impl RemoteAccess {
         settings.enabled = true;
         settings.port = port;
         Ok(Self {
+            revision: AtomicU64::new(0),
             settings: Mutex::new(settings),
             path,
         })
@@ -203,6 +251,44 @@ impl RemoteAccess {
             })
             .map(|p| p.id.clone())
     }
+    fn persist(&self, current: &mut Settings, next: Settings) -> Result<()> {
+        let bytes = serde_json::to_vec(&next)?;
+        if bytes.len() > 1024 * 1024 { bail!("远端接入设置超过大小限制"); }
+        secure_write(&self.path, &bytes)?;
+        *current = next;
+        self.revision.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn source_ids(&self, id: &str) -> Result<Option<Arc<BTreeSet<String>>>> {
+        let current = self.settings.lock().map_err(|_| anyhow::anyhow!("远端入口忙碌"))?;
+        let peer = current.peers.iter().find(|p| p.id == id).context("API Key 不存在")?;
+        Ok(peer.allowed_source_ids.clone())
+    }
+
+    pub fn set_source_ids(&self, id: &str, ids: Option<BTreeSet<String>>) -> Result<()> {
+        if ids.as_ref().is_some_and(|ids| ids.len() > 200 || ids.iter().any(|s| s.is_empty() || s.len() > 256)) {
+            bail!("允许的来源无效");
+        }
+        let mut current = self.settings.lock().map_err(|_| anyhow::anyhow!("远端入口忙碌"))?;
+        let index = current.peers.iter().position(|p| p.id == id).context("API Key 不存在")?;
+        if current.peers[index].allowed_source_ids.as_deref() == ids.as_ref() { return Ok(()); }
+        let mut next = current.clone();
+        next.peers[index].allowed_source_ids = ids.map(Arc::new);
+        self.persist(&mut current, next)?;
+        Ok(())
+    }
+
+    pub(crate) fn retain_sources(&self, ids: &HashSet<String>) -> Result<()> {
+        let mut current = self.settings.lock().map_err(|_| anyhow::anyhow!("远端入口忙碌"))?;
+        if !current.peers.iter().filter_map(|p| p.allowed_source_ids.as_ref()).any(|set| set.iter().any(|id| !ids.contains(id))) { return Ok(()); }
+        let mut next = current.clone();
+        for allowed in next.peers.iter_mut().filter_map(|p| p.allowed_source_ids.as_mut()) {
+            if allowed.iter().any(|id| !ids.contains(id)) { Arc::make_mut(allowed).retain(|id| ids.contains(id)); }
+        }
+        self.persist(&mut current, next)
+    }
+
     pub(crate) fn uses_key(&self, key: &str) -> Result<bool> {
         Ok(self
             .settings
@@ -275,6 +361,7 @@ impl RemoteAccess {
         if accepted_hosts.len() > 16 {
             bail!("此机器累计地址过多，请撤销旧 Key 后重新配置");
         }
+        let allowed_source_ids = next.peers.iter().find(|p| p.id == *id).and_then(|p| p.allowed_source_ids.clone());
         next.peers.retain(|p| p.id != *id);
         if next.peers.len() >= 100 {
             bail!("最多支持100台远端机器");
@@ -285,10 +372,10 @@ impl RemoteAccess {
             host: host.clone(),
             key: key.clone(),
             accepted_hosts,
+            allowed_source_ids,
             port: Some(next.port),
         });
-        secure_write(&self.path, &serde_json::to_vec(&next)?)?;
-        *current = next;
+        self.persist(&mut current, next)?;
         // Private IPC only. UI displays summary, never after/key/config.
         Ok(
             json!({"base_url":base_url,"key":key,"config":after,"catalog":catalog,"catalog_action":catalog_action,"model_limits":preview.model_compaction,"aliases":aliases,"provider":"codexpress","summary":format!("model_provider = codexpress\nbase_url = {base_url}\nAPI Key = 已设置（独立远端凭据）\n认证方式 = 来源池")}),
@@ -302,8 +389,7 @@ impl RemoteAccess {
                 .map_err(|_| anyhow::anyhow!("远端入口忙碌"))?;
             let mut next = current.clone();
             next.peers.retain(|p| p.id != id);
-            secure_write(&self.path, &serde_json::to_vec(&next)?)?;
-            *current = next;
+            self.persist(&mut current, next)?;
         }
         self.status().await
     }
@@ -335,7 +421,8 @@ fn authority(host: &str, port: u16) -> String {
 
 async fn gate(State(state): State<Arc<AppState>>, mut request: Request, next: Next) -> Response {
     if let Some(peer_id) = state.remote.peer(request.headers()) {
-        request.extensions_mut().insert(RemoteIngress { peer_id });
+        request.extensions_mut().insert(RemoteIngress { peer_id: peer_id.clone() });
+        return with_source_key(state, peer_id, next.run(request)).await;
     } else if !request
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
@@ -396,13 +483,13 @@ pub fn verified_device_router(state: Arc<AppState>) -> axum::Router {
                         Ok(guard) => guard,
                         Err(rejection) => return rejection.into_response(),
                     };
-                    let response = next.run(request).await;
+                    let response = with_source_key(state, peer_id, next.run(request)).await;
                     return crate::users::attach_guard(response, guard);
                 } else if let Err(rejection) = state.users.check_access(&user.user_id, now) {
                     return rejection.into_response();
                 }
             }
-            next.run(request).await
+            with_source_key(state, peer_id, next.run(request)).await
         }))
 }
 
