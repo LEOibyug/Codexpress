@@ -1009,6 +1009,7 @@ async fn confirm_manual_acceptance(
     let Some(acceptance) = accepted.take() else {
         return;
     };
+    let policies = state.model_policies.read().await.clone();
     {
         let sources = state.sources.read().await;
         if !sources
@@ -1022,7 +1023,7 @@ async fn confirm_manual_acceptance(
                 eprintln!("会话来源保存失败");
             }
         }
-        state.manual_routing.refresh(&sources, &state.affinity);
+        state.manual_routing.refresh(state, &sources, &policies);
         if let Some(key) = acceptance.key {
             if state
                 .affinity

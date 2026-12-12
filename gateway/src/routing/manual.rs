@@ -1,6 +1,5 @@
 //! Explicit source takeover, bounded by capacity and remaining conversations.
 use crate::{
-    affinity::AffinityStore,
     model::{AppState, Source, SourceRuntime},
     model_policy::{self, ClientKind, ModelPolicy},
 };
@@ -14,6 +13,65 @@ pub(crate) struct Trial {
     pub source_id: String,
     identity: String,
     started: bool,
+    // Remote takeovers drain authorized traffic. Local probes can wait for
+    // the first request even when the source pool is currently idle.
+    remaining: Option<usize>,
+}
+
+impl Trial {
+    fn public(&self) -> Value {
+        let mut result = json!({"id":self.id,"source_id":self.source_id});
+        if let Some(count) = self.remaining {
+            result["remaining"] = json!(count);
+        }
+        result
+    }
+}
+
+// This is a pool-wide check, including when called from a different device's
+// request. Never consult the caller's task-local key for another conversation.
+fn remaining(
+    state: &AppState,
+    target: &Source,
+    sources: &[SourceRuntime],
+    policies: &[ModelPolicy],
+) -> usize {
+    state
+        .affinity
+        .remote_turns(&target.id, sources)
+        .iter()
+        .filter(|turn| {
+            state
+                .remote
+                .source_ids(&turn.peer)
+                .is_ok_and(|ids| ids.is_none_or(|ids| ids.contains(&target.id)))
+                && (target.models.is_empty() || target.models.contains(&turn.model))
+                && model_policy::policy(policies, &turn.model).is_none_or(|policy| {
+                    policy.clients.contains(&turn.client)
+                        && policy
+                            .source_ids
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(&target.id))
+                })
+                && state.users.resolve_peer(&turn.peer).is_none_or(|user| {
+                    state
+                        .users
+                        .check_access(&user.user_id, crate::model::now())
+                        .is_ok()
+                        && state.users.model_allowed_for_client(
+                            &user.user_id,
+                            &turn.model,
+                            turn.client,
+                        )
+                })
+        })
+        .count()
+}
+
+pub async fn refresh(state: &AppState) {
+    let policies = state.model_policies.read().await.clone();
+    let sources = state.sources.read().await;
+    state.manual_routing.refresh(state, &sources, &policies);
 }
 
 #[derive(Default)]
@@ -40,15 +98,16 @@ impl ManualRouting {
         self.pending
             .lock()
             .ok()
-            .and_then(|pending| {
-                pending
-                    .as_ref()
-                    .map(|trial| json!({"id":trial.id,"source_id":trial.source_id}))
-            })
+            .and_then(|pending| pending.as_ref().map(Trial::public))
             .unwrap_or(Value::Null)
     }
 
     pub(crate) fn stop(&self, trial: &Trial) -> bool {
+        // A single rejected or interrupted remote conversation must not
+        // cancel other eligible handoffs. Explicit cancellation uses its ID.
+        if trial.remaining.is_some() {
+            return false;
+        }
         let Ok(mut pending) = self.pending.lock() else {
             return false;
         };
@@ -62,11 +121,16 @@ impl ManualRouting {
         false
     }
 
-    pub(crate) fn refresh(&self, sources: &[SourceRuntime], affinity: &AffinityStore) {
+    pub(crate) fn refresh(
+        &self,
+        state: &AppState,
+        sources: &[SourceRuntime],
+        policies: &[ModelPolicy],
+    ) {
         let Ok(mut pending) = self.pending.lock() else {
             return;
         };
-        let Some(trial) = pending.as_ref() else {
+        let Some(trial) = pending.as_mut() else {
             return;
         };
         let source = sources.iter().find(|runtime| {
@@ -77,9 +141,15 @@ impl ManualRouting {
                 && !super::official_exhausted(runtime, sources)
         });
         if source.is_none_or(|runtime| {
+            if let Some(count) = &mut trial.remaining {
+                *count = remaining(state, &runtime.source, sources, policies);
+                return *count == 0;
+            }
             trial.started
-                && (!affinity.capacity_status(&runtime.source).1
-                    || !affinity.has_other_conversations(&runtime.source.id, sources))
+                && (!state.affinity.capacity_status(&runtime.source).1
+                    || !state
+                        .affinity
+                        .has_other_conversations(&runtime.source.id, sources))
         }) {
             *pending = None;
         }
@@ -107,11 +177,15 @@ impl ManualRouting {
     }
 }
 
-pub(crate) async fn claim(state: &Arc<AppState>, _client: ClientKind, model: &str) -> Option<Trial> {
+pub(crate) async fn claim(
+    state: &Arc<AppState>,
+    _client: ClientKind,
+    model: &str,
+) -> Option<Trial> {
     let _routing_sync = state.routing_sync.lock().await;
     let policies = state.model_policies.read().await.clone();
     let sources = state.sources.read().await;
-    state.manual_routing.refresh(&sources, &state.affinity);
+    state.manual_routing.refresh(state, &sources, &policies);
     state.manual_routing.claim(model, &sources, &policies)
 }
 
@@ -155,6 +229,7 @@ pub(crate) async fn handle(state: &Arc<AppState>, op: &str, payload: Value) -> R
         runtime.health_revision = runtime.health_revision.wrapping_add(1);
         return Ok(json!({"recovered":true}));
     }
+    let policies = state.model_policies.read().await.clone();
     let sources = state.sources.read().await;
     let runtime = sources
         .iter()
@@ -170,13 +245,23 @@ pub(crate) async fn handle(state: &Arc<AppState>, op: &str, payload: Value) -> R
     if super::official_exhausted(runtime, &sources) {
         bail!("官方额度已耗尽，请刷新额度并确认恢复后再使用");
     }
+    let remaining = if op == "routing.takeover" {
+        let count = remaining(state, source, &sources, &policies);
+        if count == 0 {
+            return Ok(json!({"source_id":id,"remaining":0}));
+        }
+        Some(count)
+    } else {
+        None
+    };
     let trial = Trial {
+        remaining,
         id: uuid::Uuid::new_v4().to_string(),
         source_id: id.into(),
         identity: source.identity(),
         started: false,
     };
-    let response = json!({"id":trial.id,"source_id":trial.source_id});
+    let response = trial.public();
     *state
         .manual_routing
         .pending

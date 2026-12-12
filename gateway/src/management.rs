@@ -46,7 +46,7 @@ fn status_snapshot(
     sources: Vec<crate::model::SourceRuntime>,
     model_policies: Arc<[crate::model_policy::ModelPolicy]>,
 ) -> Result<Value> {
-    state.manual_routing.refresh(&sources, &state.affinity);
+    state.manual_routing.refresh(state, &sources, &model_policies);
     crate::routing::notify_quotas(state, &sources);
     let active = state.usage.active_by_source();
     let mut source_statuses = Vec::with_capacity(sources.len());
@@ -98,7 +98,7 @@ pub async fn dispatch(state: &Arc<AppState>, op: &str, payload: Value) -> Result
     match op {
         "status" => status(state).await,
         "credentials" => Ok(credentials(state).await),
-        "routing.recover" | "routing.try" | "routing.cancel" => {
+        "routing.recover" | "routing.try" | "routing.takeover" | "routing.cancel" => {
             crate::routing::manual::handle(state, op, payload).await
         }
         op if op.starts_with("credentials.") => {

@@ -582,8 +582,7 @@ async fn after_manual_failure(
         }
     }
     if !stop_takeover {
-        let sources = state.sources.read().await;
-        state.manual_routing.refresh(&sources, &state.affinity);
+        routing::manual::refresh(&state).await;
     }
     Box::pin(forward_once(
         state,
@@ -1319,6 +1318,11 @@ async fn forward_once(
                 }
             }
         };
+        if !native_compaction && parts.uri.path() == "/v1/responses" {
+            if let (Some(lease), Some(peer)) = (&route_lease, crate::remote::public_peer(&parts.extensions)) {
+                lease.set_remote_turn(peer, model, client_kind);
+            }
+        }
         if omp_ingress && parts.uri.path() == "/v1/responses"
             && crate::chatbot::is_compaction_v2(&parsed)
             && crate::omp_ingress::compaction_capability(&candidate, parts.extensions.get::<crate::remote::PublicDevice>().is_some()) == Some(false)

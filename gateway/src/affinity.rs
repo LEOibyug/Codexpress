@@ -30,7 +30,16 @@ struct CapacityKey {
     identity: String,
     conversation: String,
 }
+// Only the verified device ID and admission metadata live with an activity
+// slot. No credentials or original session identifiers are stored here.
+pub(crate) struct RemoteTurn {
+    pub peer: String,
+    pub model: String,
+    pub client: crate::model_policy::ClientKind,
+}
+
 struct CapacityActivity {
+    remote: Option<Arc<RemoteTurn>>,
     users: usize,
     last_released: Option<Instant>,
 }
@@ -210,6 +219,27 @@ impl AffinityStore {
                 .is_none_or(|limit| active < limit as usize),
         )
     }
+    pub(crate) fn remote_turns(
+        &self,
+        target: &str,
+        sources: &[crate::model::SourceRuntime],
+    ) -> Vec<Arc<RemoteTurn>> {
+        let Ok(data) = self.data.lock() else { return Vec::new() };
+        let now = Instant::now();
+        data.capacity.iter().filter_map(|(key, activity)| {
+            let turn = activity.remote.as_ref()?;
+            if key.source_id == target { return None; }
+            let source = &sources.iter().find(|r| r.source.id == key.source_id)?.source;
+            if !activity.active(now, source.active_conversation_window_seconds) { return None; }
+            // Completed anonymous requests have no next turn. Ignore the old
+            // capacity tail immediately after a confirmed transfer.
+            if activity.users == 0 && !data.entries.get(&key.conversation).is_some_and(|entry| {
+                entry.source_id == key.source_id && entry.identity == key.identity
+            }) { return None; }
+            Some(turn.clone())
+        }).collect()
+    }
+
     pub(crate) fn has_other_conversations(
         &self,
         target: &str,
@@ -372,6 +402,7 @@ impl AffinityStore {
             .entry(capacity_key.clone())
             .and_modify(|activity| activity.users += 1)
             .or_insert(CapacityActivity {
+                remote: None,
                 users: 1,
                 last_released: None,
             });
@@ -516,6 +547,16 @@ pub struct RouteLease {
     retain_capacity: bool,
 }
 impl RouteLease {
+    pub(crate) fn set_remote_turn(&self, peer: &str, model: &str, client: crate::model_policy::ClientKind) {
+        if let Ok(mut data) = self.store.data.lock() {
+            if let Some(activity) = data.capacity.get_mut(&self.capacity_key) {
+                activity.remote = Some(Arc::new(RemoteTurn {
+                    peer: peer.to_owned(), model: model.to_owned(), client,
+                }));
+            }
+        }
+    }
+
     pub fn commit(&mut self) -> Result<()> {
         if self.committed {
             return Ok(());

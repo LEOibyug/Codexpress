@@ -625,6 +625,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_takeover_counts_each_active_conversations_own_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().to_owned(), 0, "fixture".into()).unwrap();
+        let old = recovery_source();
+        let mut target = old.clone();
+        target.id = "target".into();
+        target.models = vec!["m".into()];
+        *state.sources.write().await = vec![SourceRuntime::new(old.clone()), SourceRuntime::new(target)];
+        for peer in ["allowed", "denied"] {
+            crate::remote::prepare_test_key(&state, peer);
+            for model in ["m", "unsupported"] {
+                let key = crate::affinity::key(peer, model);
+                let mut lease = state.affinity.reserve(Some(&key), &old, false, false, None).unwrap();
+                lease.set_remote_turn(peer, model, ClientKind::Omp);
+                lease.commit().unwrap();
+            }
+        }
+        state.remote.set_source_ids("denied", Some(Default::default())).unwrap();
+        let payload = json!({"source_id":"target"});
+        let op = manual::handle(&state, "routing.takeover", payload.clone()).await.unwrap();
+        assert_eq!(op["remaining"], 1);
+        crate::remote::with_source_key(state.clone(), "denied".into(), async {
+            assert!(manual::claim(&state, ClientKind::Omp, "m").await.is_none());
+            assert_eq!(state.manual_routing.status(), op);
+        }).await;
+        state.remote.set_source_ids("allowed", Some(Default::default())).unwrap();
+        manual::refresh(&state).await;
+        assert!(state.manual_routing.status().is_null());
+        let none = manual::handle(&state, "routing.takeover", payload).await.unwrap();
+        assert_eq!(none["remaining"], 0);
+        assert!(state.manual_routing.status().is_null());
+    }
+
+    #[tokio::test]
     async fn model_policy_revocation_blocks_preselected_manual_priority_and_bound_routes() {
         let directory = tempfile::tempdir().unwrap();
         let state = AppState::new(directory.path().to_owned(), 0, "fixture".into()).unwrap();
