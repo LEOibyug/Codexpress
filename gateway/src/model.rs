@@ -142,6 +142,10 @@ impl Source {
         Ok(())
     }
 
+    pub(crate) fn allows_direct(&self) -> bool {
+        self.kind != "official" || cfg!(feature = "remote-official-direct")
+    }
+
     pub fn validate_configuration(&self) -> Result<()> {
         if self.id.is_empty()
             || self.id.len() > 128
@@ -185,7 +189,7 @@ impl Source {
             bail!("官方来源必须使用官方 Codex 地址");
         }
         match self.proxy.mode.as_str() {
-            "direct" if self.kind == "official" => {
+            "direct" if !self.allows_direct() => {
                 bail!("官方来源不能使用强制直连，请使用系统代理或指定代理")
             }
             "direct" | "system" => {}
@@ -487,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn system_proxy_mode_validates_across_sources_while_direct_remains_forbidden_for_official() {
+    fn proxy_modes_respect_official_direct_feature() {
         let mut off = official();
         off.proxy = ProxyPolicy {
             mode: "system".into(),
@@ -496,7 +500,7 @@ mod tests {
         off.validate().unwrap();
 
         off.proxy.mode = "direct".into();
-        assert!(off.validate().is_err());
+        assert_eq!(off.validate().is_ok(), cfg!(feature = "remote-official-direct"));
 
         for (kind, base_url) in [
             ("api", "https://example.com/v1"),

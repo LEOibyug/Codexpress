@@ -86,7 +86,7 @@ fn build_client(source: &Source) -> Result<reqwest::Client> {
         .pool_max_idle_per_host(2)
         .connect_timeout(std::time::Duration::from_secs(15));
     match source.proxy.mode.as_str() {
-        "direct" if source.kind != "official" => {
+        "direct" if source.allows_direct() => {
             builder = builder.no_proxy();
         }
         "system" => {
@@ -192,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn client_accepts_system_proxy_for_official_and_api_while_rejecting_official_direct() {
+    fn transport_respects_official_direct_feature() {
         let off_system = source(
             &format!("off-sys-{}", uuid::Uuid::new_v4()),
             "official",
@@ -215,7 +215,7 @@ mod tests {
             "https://chatgpt.com/backend-api/codex",
             "direct",
         );
-        assert!(client(&off_direct).is_err());
+        assert_eq!(client(&off_direct).is_ok(), cfg!(feature = "remote-official-direct"));
     }
 
     #[test]

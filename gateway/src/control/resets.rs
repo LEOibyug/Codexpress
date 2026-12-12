@@ -134,12 +134,10 @@ async fn official_binding(state: &Arc<AppState>, id: &str) -> Result<Binding> {
         .find(|r| r.source.id == id)
         .context("官方来源不存在")?
         .source;
-    if source.kind != "official"
-        || source.official_account_id().is_none()
-        || !matches!(source.proxy.mode.as_str(), "explicit" | "system")
-    {
-        bail!("请选择已登录且使用系统代理或指定代理的官方来源");
+    if source.kind != "official" || source.official_account_id().is_none() {
+        bail!("请选择已登录的官方来源");
     }
+    source.validate_configuration()?;
     source.validate_official_account()?;
     Ok(Binding::of(source))
 }

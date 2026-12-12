@@ -4,6 +4,9 @@ version = "0.8.53"
 edition = "2021"
 rust-version = "1.85"
 
+[features]
+remote-official-direct = []
+
 [dependencies]
 anyhow = "1"
 async-stream = "0.3"
