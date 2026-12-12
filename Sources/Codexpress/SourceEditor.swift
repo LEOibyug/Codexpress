@@ -226,7 +226,7 @@ struct SourceEditor: View {
                 try await model.saveSource(draft, apiKey: apiKey)
                 apiKey = ""; dismiss()
                 if isNew && draft.defaultsDiscoveredModelsDisabled && !draft.models.isEmpty {
-                    model.notice = "已添加 \(draft.kindLabel) 来源，新获取的模型默认停用，请在「模型」页勾选启用。"
+                    model.notice = "已添加 \(draft.kindLabel) 来源，可在「模型」页查看和调整启用状态。"
                 }
                 if isNew && draft.official && model.loginFlow == nil { model.login(draft) }
             }

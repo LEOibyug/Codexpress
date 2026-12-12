@@ -323,6 +323,10 @@ fn normalized_model(id: &str, metadata: Option<&Value>, rule: Option<&ModelCompa
             }
         }
     }
+    // Codex publishes working and maximum input windows, but omits the API output cap.
+    if id == "gpt-6.3-astra" && model["max_output_tokens"].is_null() {
+        model["max_output_tokens"] = json!(128_000);
+    }
     if model.get("cost").is_none_or(Value::is_null) {
         if let Some(cost) = crate::pricing::model_cost(id) { model["cost"] = cost; }
     }

@@ -137,7 +137,7 @@ pub fn estimate(record: &Value, historical: bool) -> Value {
     let Some(price) = price_for_model(model) else {
         return unavailable("unknown_model");
     };
-    let gpt_62 = matches!(price.id.as_str(), "gpt-6.2-sol" | "gpt-6.2-astra");
+    let codex_credit_rates = matches!(price.id.as_str(), "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra");
     let tier = details["service_tier"].as_str().unwrap_or("default");
     let multiplier = match tier {
         "default" | "standard" | "auto" => Some(1.0),
@@ -168,14 +168,14 @@ pub fn estimate(record: &Value, historical: bool) -> Value {
         .min(input - read);
     // New Codex credit references keep cache writes within ordinary input;
     // preserve the existing older-model reference behavior.
-    let subscription_pricing = gpt_62 && (official || subscription);
+    let subscription_pricing = codex_credit_rates && (official || subscription);
     let uncached = input - read - if subscription_pricing { 0 } else { write };
     let long = price
         .long_context_over
         .is_some_and(|threshold| input > threshold);
     // Only 6.1 Sol has a documented official subscription exemption. Preserve
-    // older opt-in references, but do not infer an exemption for 6.2.
-    let waived = !gpt_62 && (subscription || official && price.id == "gpt-6.1-sol");
+    // older opt-in references, but do not infer an exemption for newer models.
+    let waived = !codex_credit_rates && (subscription || official && price.id == "gpt-6.1-sol");
     let long_priced = long && !waived;
     if long_priced && matches!(tier, "priority" | "fast") && price.session_scope {
         return unavailable("unknown_tier");
@@ -327,9 +327,10 @@ mod tests {
         assert_eq!(estimate(&value, false)["status"], "unknown_tier");
     }
     #[test]
-    fn gpt_62_prices_full_requests_at_the_long_context_boundary_and_supported_tiers() {
+    fn gpt_62_and_63_prices_full_requests_at_the_long_context_boundary_and_supported_tiers() {
         for (model, short_total, long_total, retained_total, fast_total, batch_total) in [
             ("gpt-6.2-sol", 0.175, 0.345004, 0.355004, 0.690008, 0.172502),
+            ("gpt-6.3-astra", 0.7, 1.380016, 1.420016, 2.760032, 0.690008),
             ("gpt-6.2-astra", 0.7, 1.380016, 1.420016, 2.760032, 0.690008),
         ] {
             let mut value = record(272000, 200000);
@@ -360,8 +361,8 @@ mod tests {
     }
 
     #[test]
-    fn gpt_62_subscription_references_keep_the_surcharge_without_a_cache_write_premium() {
-        for (model, total) in [("gpt-6.2-sol", 0.343004), ("gpt-6.2-astra", 1.372016)] {
+    fn gpt_62_and_63_subscription_references_keep_the_surcharge_without_a_cache_write_premium() {
+        for (model, total) in [("gpt-6.2-sol", 0.343004), ("gpt-6.2-astra", 1.372016), ("gpt-6.3-astra", 1.372016)] {
             let mut value = record(272001, 200000);
             value["model"] = json!(model);
             value["token_details"]["cache_write_input_tokens"] = json!(2000);

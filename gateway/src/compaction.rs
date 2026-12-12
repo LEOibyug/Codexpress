@@ -167,22 +167,7 @@ pub fn catalog_with_additions(
 }
 
 pub fn bundled_catalog() -> Result<Value> {
-    let mut catalog: Value = serde_json::from_str(include_str!("../resources/codex-models-0.162.1.json"))?;
-    let supplement: Value = serde_json::from_str(include_str!("../resources/codex-model-capabilities.json"))?;
-    let models = catalog["models"].as_array_mut().context("内置模型目录缺少 models")?;
-    for capability in supplement["models"].as_array().into_iter().flatten() {
-        let id = capability["slug"].as_str().context("内置模型能力缺少模型 ID")?;
-        let index = if let Some(index) = models.iter().position(|model| model["slug"] == id) {
-            index
-        } else {
-            models.push(metadata_for_model(models, id));
-            models.len() - 1
-        };
-        if let (Some(model), Some(capability)) = (models[index].as_object_mut(), capability.as_object()) {
-            model.extend(capability.clone());
-        }
-    }
-    Ok(catalog)
+    Ok(serde_json::from_str(include_str!("../resources/codex-models-0.177.3.json"))?)
 }
 
 /// Apply rules to supplied metadata without opening any local Codex files.
@@ -241,7 +226,7 @@ pub fn catalog_from_value(
             let instructions = model
                 .pointer("/model_messages/instructions_template")
                 .and_then(Value::as_str)
-                .unwrap_or(include_str!("../resources/codex-prompt-0.162.1.md"));
+                .unwrap_or(include_str!("../resources/codex-prompt-0.177.3.md"));
             model["base_instructions"] = json!(instructions);
         }
     }
@@ -299,7 +284,7 @@ pub(crate) fn metadata_for_model(models: &[Value], id: &str) -> Value {
         "truncation_policy":{"mode":"bytes","limit":10000},
         "context_window":272000,"max_context_window":272000,
         "effective_context_window_percent":95,"experimental_supported_tools":[],
-        "model_messages":{"instructions_template":include_str!("../resources/codex-prompt-0.162.1.md")}
+        "model_messages":{"instructions_template":include_str!("../resources/codex-prompt-0.177.3.md")}
     }));
     metadata["slug"] = json!(id);
     metadata["display_name"] = json!(id);

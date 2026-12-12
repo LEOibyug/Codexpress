@@ -28,7 +28,7 @@ fn discovered_models_keep_upstream_capabilities_with_explicit_context_limits() {
     fs::create_dir_all(state.join("model-catalogs")).unwrap();
     fs::write(home.join("config.toml"), "model = \"gpt-6.1-sol\"\n").unwrap();
     let additions = serde_json::json!({"models":[
-        {"slug":"gpt-6.1-terra","display_name":"GPT-6.1 Terra","context_window":400000,"max_context_window":1050000,
+        {"slug":"fixture-new-terra","display_name":"GPT-6.1 Terra","context_window":400000,"max_context_window":1050000,
          "supported_reasoning_levels":[{"effort":"max","description":"Maximum"}],"model_messages":{"instructions_template":"upstream instructions"},"supports_parallel_tool_calls":true},
         {"slug":"gpt-6.1-sol","model_messages":{"instructions_template":"must not overwrite existing configuration"}}
     ]});
@@ -42,14 +42,14 @@ fn discovered_models_keep_upstream_capabilities_with_explicit_context_limits() {
         &state,
         17863,
         "fixture-key",
-        &[rule("gpt-6.1-terra", 600000, Some(1000000))],
+        &[rule("fixture-new-terra", 600000, Some(1000000))],
     )
     .unwrap();
     let catalog = active_catalog(&home);
     let models = catalog["models"].as_array().unwrap();
     let terra = models
         .iter()
-        .find(|m| m["slug"] == "gpt-6.1-terra")
+        .find(|m| m["slug"] == "fixture-new-terra")
         .unwrap();
     assert_eq!(terra["context_window"], 1000000);
     assert_eq!(terra["max_context_window"], 1000000);

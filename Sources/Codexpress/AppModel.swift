@@ -1271,6 +1271,8 @@ import ServiceManagement
         var policies = settings.modelPolicies ?? []
         lazy var otherSources = settings.sources.lazy.filter { $0.id != source.id && !$0.defaultsDiscoveredModelsDisabled }.sorted { $0.priority < $1.priority }
         for modelID in source.models where !previousSet.contains(modelID) {
+            // Keep existing explicit policies, including a manual opt-out.
+            if source.isOpenAI && modelID == "gpt-6.3-astra" { continue }
             let index = policies.firstIndex { $0.model == modelID }
             if let index, policies[index].sourceIDs != nil { continue }
             let sourceIDs = otherSources.compactMap { $0.models.isEmpty || $0.models.contains(modelID) ? $0.id : nil }

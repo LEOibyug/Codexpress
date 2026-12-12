@@ -96,6 +96,14 @@ async fn client_catalogs_and_dispatch_share_model_policies_without_losing_native
         assert_eq!(model["context_window"], 872000);
         assert!(model.get("max_output_tokens").is_none());
     }
+    let astra = native_models.iter().find(|model| model["id"] == "gpt-6.3-astra").unwrap();
+    assert_eq!(astra["default_context_window"], 272000);
+    assert_eq!(astra["max_context_window"], 872000);
+    assert_eq!(astra["auto_compact_token_limit"], Value::Null);
+    assert_eq!(astra["max_output_tokens"], 128000);
+    assert_eq!(astra["input"], json!(["text", "image", "audio"]));
+    assert!(astra["thinking"]["efforts"].as_array().unwrap().contains(&json!("persistent")));
+    assert_eq!(astra["cost"], json!({"input":8.0,"output":40.0,"cacheRead":0.4,"cacheWrite":10.0}));
     let native = relay::router(state.clone());
     for (path, expected) in [("/v1/models", "chat-only"), ("/omp/v1/models", "omp-only")] {
         let response = chat.clone().oneshot(request(17865, key, path, None, None)).await.unwrap();

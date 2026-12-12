@@ -183,7 +183,7 @@ final class PersistenceTests: XCTestCase {
         var openaiSource = openai
         openaiSource.id = "openai-src"
         openaiSource.priority = 2
-        openaiSource.models = ["gpt-5.4", "o3"]
+        openaiSource.models = ["gpt-5.4", "o3", "gpt-6.3-astra", "gpt-6.3-astra-healthcare"]
 
         var settings = AppSettings()
         settings.sources = [customAPI, googleSource, openaiSource]
@@ -202,6 +202,12 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(gptPolicy?.clients, [.codex, .omp])
         XCTAssertTrue(ModelPolicy.isEnabled("gpt-5.4", on: customAPI, in: settings))
         XCTAssertFalse(ModelPolicy.isEnabled("gpt-5.4", on: openaiSource, in: settings))
+
+        XCTAssertTrue(ModelPolicy.isEnabled("gpt-6.3-astra", on: openaiSource, in: settings))
+        XCTAssertFalse(ModelPolicy.isEnabled("gpt-6.3-astra-healthcare", on: openaiSource, in: settings))
+        try ModelPolicy.setModelsEnabled(["gpt-6.3-astra"], enabled: false, in: &settings)
+        AppModel.applyDefaultDisabledPolicies(for: openaiSource, in: &settings)
+        XCTAssertFalse(ModelPolicy.isEnabled("gpt-6.3-astra", in: settings))
 
         let o3Policy = settings.modelPolicies?.first { $0.model == "o3" }
         XCTAssertEqual(o3Policy?.sourceIDs, [])

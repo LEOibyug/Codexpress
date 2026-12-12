@@ -386,7 +386,7 @@ mod tests {
         let version = url.query_pairs().find(|(key, _)| key == "client_version").unwrap().1;
         let version: Vec<u32> = version.split('.').map(|part| part.parse().unwrap()).collect();
         assert_eq!(version.len(), 3);
-        assert!(version.as_slice() >= [0, 166, 0].as_slice(), "6.2 官方目录要求至少 0.166.0 客户端协议");
+        assert!(version.as_slice() >= [0, 177, 0].as_slice(), "6.3 Astra 官方目录要求至少 0.177.0 客户端协议");
     }
 
     #[test]
