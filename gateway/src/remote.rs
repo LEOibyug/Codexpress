@@ -157,16 +157,18 @@ pub(crate) fn public_user(extensions: &http::Extensions) -> Option<&crate::users
     extensions.get::<PublicDevice>()?;
     extensions.get::<crate::users::UserIngress>()
 }
+type AllowedSourceIds = Option<Arc<BTreeSet<String>>>;
+
 // Dispatch and retry futures run in the verified request's task. Read the
 // current policy at selection and submission, not just at authentication.
 struct SourceKey {
     state: Arc<AppState>,
     peer_id: String,
-    cached: RefCell<Option<(u64, Option<Arc<BTreeSet<String>>>)>>,
+    cached: RefCell<Option<(u64, AllowedSourceIds)>>,
 }
 
 impl SourceKey {
-    fn read<T>(&self, f: impl FnOnce(&Option<Arc<BTreeSet<String>>>) -> T) -> T {
+    fn read<T>(&self, f: impl FnOnce(&AllowedSourceIds) -> T) -> T {
         let remote = &self.state.remote;
         let revision = remote.revision.load(Ordering::Acquire);
         let mut cache = self.cached.borrow_mut();
@@ -185,7 +187,7 @@ pub(crate) async fn with_source_key<F: Future>(state: Arc<AppState>, peer_id: St
     SOURCE_KEY.scope(SourceKey { state, peer_id, cached: RefCell::new(None) }, future).await
 }
 
-pub(crate) fn scoped_source_ids() -> Option<Arc<BTreeSet<String>>> {
+pub(crate) fn scoped_source_ids() -> AllowedSourceIds {
     SOURCE_KEY.try_with(|key| key.read(Clone::clone)).ok().flatten()
 }
 
